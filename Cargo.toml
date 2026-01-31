@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "crates/reader",
+    "crates/wallet-daemon",
+    "crates/wallets-core",
+]
+resolver = "2"
