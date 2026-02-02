@@ -1,12 +1,20 @@
 use std::sync::Arc;
 
 use accesskit_winit::Adapter as A11yAdapter;
-use wallets_core::{Block, Document, Inline, ViewToolkit};
+use wallets_core::{Block, Document, Inline, Protocol, ViewToolkit};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
+
+// ---------------------------------------------------------------------------
+// Embedded fonts (ET Book)
+// ---------------------------------------------------------------------------
+
+const ET_BOOK_ROMAN: &[u8] = include_bytes!("../fonts/et-book-roman-line-figures.otf");
+const ET_BOOK_BOLD: &[u8] = include_bytes!("../fonts/et-book-bold-line-figures.otf");
+const ET_BOOK_ITALIC: &[u8] = include_bytes!("../fonts/et-book-display-italic-old-style-figures.otf");
 
 // ---------------------------------------------------------------------------
 // ViewToolkit implementation — stores content from protocol calls
@@ -52,17 +60,17 @@ impl ColourMode {
         match self {
             Self::Light => ColourPalette {
                 background: wgpu::Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
+                    r: 0.98,
+                    g: 0.976,
+                    b: 0.957,
                     a: 1.0,
                 },
-                foreground: glyphon::Color::rgb(26, 26, 26),
+                foreground: glyphon::Color::rgb(34, 34, 34),
                 heading: glyphon::Color::rgb(0, 0, 0),
-                link: glyphon::Color::rgb(0, 102, 204),
+                link: glyphon::Color::rgb(88, 88, 88),
                 code: glyphon::Color::rgb(51, 51, 51),
-                subdued: glyphon::Color::rgb(102, 102, 102),
-                separator: glyphon::Color::rgb(153, 153, 153),
+                subdued: glyphon::Color::rgb(120, 120, 120),
+                separator: glyphon::Color::rgb(190, 190, 190),
                 focus: glyphon::Color::rgb(0, 102, 204),
             },
             Self::Dark => ColourPalette {
@@ -124,11 +132,12 @@ struct ColourPalette {
 // Document layout engine (0.7)
 // ---------------------------------------------------------------------------
 
-const MARGIN_LEFT: f32 = 50.0;
-const MARGIN_TOP: f32 = 50.0;
-const MARGIN_RIGHT: f32 = 50.0;
-const BLOCK_SPACING: f32 = 16.0;
-const HEADING_SPACE_ABOVE: f32 = 12.0;
+const MARGIN_LEFT: f32 = 80.0;
+const MARGIN_TOP: f32 = 60.0;
+const MARGIN_RIGHT: f32 = 80.0;
+const BLOCK_SPACING: f32 = 22.0;
+const HEADING_SPACE_ABOVE: f32 = 28.0;
+const MAX_CONTENT_WIDTH: f32 = 580.0;
 const LIST_INDENT: f32 = 24.0;
 const QUOTE_INDENT: f32 = 24.0;
 const SCROLL_STEP: f32 = 40.0;
@@ -140,12 +149,32 @@ const SCALE_MIN: f32 = 0.75;
 const SCALE_MAX: f32 = 4.0;
 const SCALE_DEFAULT: f32 = 1.0;
 
+/// A single underline segment for a link span.
+#[derive(Clone)]
+struct UnderlineRect {
+    x: f32,
+    width: f32,
+    y: f32,
+}
+
+/// A clickable link region within a LayoutBlock.
+struct LinkSpan {
+    /// Bounding rectangles for this link (may span multiple lines).
+    rects: Vec<UnderlineRect>,
+    /// The target URL.
+    url: String,
+}
+
 struct LayoutBlock {
     buffer: glyphon::Buffer,
     x: f32,
     y: f32,
     height: f32,
     color: glyphon::Color,
+    /// Underline rects for link spans, relative to the block's (x, y).
+    underlines: Vec<UnderlineRect>,
+    /// Clickable link regions with associated URLs.
+    links: Vec<LinkSpan>,
 }
 
 struct DocumentLayout {
@@ -170,32 +199,50 @@ impl DocumentLayout {
         viewport_width: f32,
         palette: &ColourPalette,
         scale: f32,
+        dpi_scale: f32,
     ) -> Self {
         let mut layout = Self::new();
-        let content_width = viewport_width - MARGIN_LEFT - MARGIN_RIGHT;
-        let mut y = MARGIN_TOP;
+        let d = dpi_scale;
+        let margin_left = MARGIN_LEFT * d;
+        let margin_top = MARGIN_TOP * d;
+        let margin_right = MARGIN_RIGHT * d;
+        let block_spacing = BLOCK_SPACING * d;
+        let heading_space = HEADING_SPACE_ABOVE * d;
+        let max_width = MAX_CONTENT_WIDTH * d;
+        let effective_scale = scale * dpi_scale;
+        let content_width = (viewport_width - margin_left - margin_right).min(max_width);
+        let mut y = margin_top;
+
+        let m = LayoutMetrics {
+            margin_left,
+            block_spacing,
+            heading_space,
+            dpi_scale: d,
+        };
 
         // Title
         if !document.title.is_empty() {
             let buf = make_text_buffer(
                 font_system,
                 &document.title,
-                scaled(32.0, 40.0, scale),
+                scaled(35.0, 44.0, effective_scale),
                 content_width,
                 glyphon::Attrs::new()
-                    .family(glyphon::Family::Serif)
+                    .family(glyphon::Family::Name("Georgia"))
                     .weight(glyphon::Weight::BOLD),
             );
             let h = buffer_height(&buf);
             if h > 0.0 {
                 layout.blocks.push(LayoutBlock {
                     buffer: buf,
-                    x: MARGIN_LEFT,
+                    x: margin_left,
                     y,
                     height: h,
                     color: palette.heading,
+                    underlines: Vec::new(),
+                    links: Vec::new(),
                 });
-                y += h + BLOCK_SPACING;
+                y += h + block_spacing;
             }
         }
 
@@ -204,22 +251,24 @@ impl DocumentLayout {
             let buf = make_text_buffer(
                 font_system,
                 subtitle,
-                scaled(20.0, 28.0, scale),
+                scaled(22.0, 31.0, effective_scale),
                 content_width,
                 glyphon::Attrs::new()
-                    .family(glyphon::Family::Serif)
+                    .family(glyphon::Family::Name("Georgia"))
                     .style(glyphon::Style::Italic),
             );
             let h = buffer_height(&buf);
             if h > 0.0 {
                 layout.blocks.push(LayoutBlock {
                     buffer: buf,
-                    x: MARGIN_LEFT,
+                    x: margin_left,
                     y,
                     height: h,
                     color: palette.subdued,
+                    underlines: Vec::new(),
+                    links: Vec::new(),
                 });
-                y += h + BLOCK_SPACING;
+                y += h + block_spacing;
             }
         }
 
@@ -242,36 +291,98 @@ impl DocumentLayout {
                 text.push_str(date);
             }
             if !text.is_empty() {
+                let text = text.to_uppercase();
                 let buf = make_text_buffer(
                     font_system,
                     &text,
-                    scaled(14.0, 20.0, scale),
+                    scaled(12.0, 20.0, effective_scale),
                     content_width,
                     glyphon::Attrs::new()
                         .family(glyphon::Family::SansSerif)
-                        .style(glyphon::Style::Italic),
+                        .stretch(glyphon::Stretch::Normal),
                 );
                 let h = buffer_height(&buf);
                 if h > 0.0 {
                     layout.blocks.push(LayoutBlock {
                         buffer: buf,
-                        x: MARGIN_LEFT,
+                        x: margin_left,
                         y,
                         height: h,
                         color: palette.subdued,
+                        underlines: Vec::new(),
+                        links: Vec::new(),
                     });
-                    y += h + BLOCK_SPACING * 1.5;
+                    y += h + block_spacing * 1.5;
                 }
             }
         }
 
         // Body blocks
         for block in &document.blocks {
-            y = layout.layout_block(font_system, block, content_width, y, 0.0, palette, scale);
+            y = layout.layout_block(
+                font_system,
+                block,
+                content_width,
+                y,
+                0.0,
+                palette,
+                effective_scale,
+                &m,
+            );
         }
 
-        layout.total_height = y + MARGIN_TOP;
+        layout.total_height = y + margin_top;
         layout
+    }
+
+    /// Reflow existing buffers to a new viewport width.
+    ///
+    /// Unlike `build`, this does NOT re-create buffers or re-run HarfBuzz
+    /// shaping. It calls `set_size` + `shape_until_scroll` on each existing
+    /// buffer, which only re-runs line breaking with already-shaped glyphs,
+    /// then recomputes y positions from the new heights.
+    fn reflow(
+        &mut self,
+        font_system: &mut glyphon::FontSystem,
+        viewport_width: f32,
+        dpi_scale: f32,
+    ) {
+        if self.blocks.is_empty() {
+            return;
+        }
+
+        let margin_left = MARGIN_LEFT * dpi_scale;
+        let margin_right = MARGIN_RIGHT * dpi_scale;
+        let max_width = MAX_CONTENT_WIDTH * dpi_scale;
+        let content_width = (viewport_width - margin_left - margin_right).min(max_width);
+
+        // Capture inter-block gaps before heights change.
+        let mut gaps: Vec<f32> = Vec::with_capacity(self.blocks.len());
+        let mut prev_bottom = 0.0f32;
+        for block in &self.blocks {
+            gaps.push(block.y - prev_bottom);
+            prev_bottom = block.y + block.height;
+        }
+        let trailing = self.total_height - prev_bottom;
+
+        // Update buffer widths and re-run line breaking.
+        for block in &mut self.blocks {
+            let left_offset = block.x - margin_left;
+            let available = (content_width - left_offset).max(100.0);
+            block.buffer.set_size(font_system, Some(available), None);
+            block.buffer.shape_until_scroll(font_system, false);
+            block.height = buffer_height(&block.buffer);
+        }
+
+        // Recompute y positions with the preserved gaps.
+        let mut y = 0.0f32;
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            y += gaps[i];
+            block.y = y;
+            y += block.height;
+        }
+
+        self.total_height = y + trailing;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -284,29 +395,42 @@ impl DocumentLayout {
         left_offset: f32,
         palette: &ColourPalette,
         scale: f32,
+        m: &LayoutMetrics,
     ) -> f32 {
-        let x = MARGIN_LEFT + left_offset;
+        let x = m.margin_left + left_offset;
         let available = (content_width - left_offset).max(100.0);
+        let d = m.dpi_scale;
 
         match block {
             Block::Heading { text, level, .. } => {
-                y += HEADING_SPACE_ABOVE;
+                y += m.heading_space;
                 let metrics = match level {
-                    1 => scaled(28.0, 36.0, scale),
-                    2 => scaled(24.0, 32.0, scale),
-                    3 => scaled(21.0, 28.0, scale),
-                    _ => scaled(18.0, 26.0, scale),
+                    1 => scaled(31.0, 40.0, scale),
+                    2 => scaled(26.0, 35.0, scale),
+                    3 => scaled(23.0, 31.0, scale),
+                    _ => scaled(20.0, 31.0, scale),
                 };
-                let buf = make_inline_buffer(
+                let heading_attrs = match level {
+                    1 => glyphon::Attrs::new()
+                        .family(glyphon::Family::Name("ETBookOT"))
+                        .weight(glyphon::Weight::BOLD),
+                    2 => glyphon::Attrs::new()
+                        .family(glyphon::Family::Name("ETBookOT"))
+                        .weight(glyphon::Weight::SEMIBOLD),
+                    _ => glyphon::Attrs::new()
+                        .family(glyphon::Family::Name("ETBookOT"))
+                        .weight(glyphon::Weight::NORMAL)
+                        .style(glyphon::Style::Italic),
+                };
+                let (buf, link_urls) = make_inline_buffer(
                     font_system,
                     text,
                     metrics,
                     available,
-                    glyphon::Attrs::new()
-                        .family(glyphon::Family::Serif)
-                        .weight(glyphon::Weight::BOLD),
+                    heading_attrs,
                     palette.link,
                 );
+                let (underlines, links) = collect_link_geometry(&buf, &link_urls);
                 let h = buffer_height(&buf);
                 if h > 0.0 {
                     self.blocks.push(LayoutBlock {
@@ -315,22 +439,25 @@ impl DocumentLayout {
                         y,
                         height: h,
                         color: palette.heading,
+                        underlines,
+                        links,
                     });
                     self.heading_indices.push(self.blocks.len() - 1);
                     y += h;
                 }
-                y + BLOCK_SPACING
+                y + m.block_spacing
             }
 
             Block::Paragraph(inlines) => {
-                let buf = make_inline_buffer(
+                let (buf, link_urls) = make_inline_buffer(
                     font_system,
                     inlines,
-                    scaled(18.0, 26.0, scale),
+                    scaled(20.0, 31.0, scale),
                     available,
-                    glyphon::Attrs::new().family(glyphon::Family::Serif),
+                    glyphon::Attrs::new().family(glyphon::Family::Name("ETBookOT")),
                     palette.link,
                 );
+                let (underlines, links) = collect_link_geometry(&buf, &link_urls);
                 let h = buffer_height(&buf);
                 if h > 0.0 {
                     self.blocks.push(LayoutBlock {
@@ -339,10 +466,12 @@ impl DocumentLayout {
                         y,
                         height: h,
                         color: palette.foreground,
+                        underlines,
+                        links,
                     });
                     y += h;
                 }
-                y + BLOCK_SPACING
+                y + m.block_spacing
             }
 
             Block::Image { alt, .. } => {
@@ -351,7 +480,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &placeholder,
-                    scaled(14.0, 20.0, scale),
+                    scaled(15.0, 22.0, scale),
                     available,
                     glyphon::Attrs::new()
                         .family(glyphon::Family::SansSerif)
@@ -365,10 +494,12 @@ impl DocumentLayout {
                         y,
                         height: h,
                         color: palette.subdued,
+                        underlines: Vec::new(),
+                        links: Vec::new(),
                     });
                     y += h;
                 }
-                y + BLOCK_SPACING
+                y + m.block_spacing
             }
 
             Block::Figure { alt, caption, .. } => {
@@ -377,7 +508,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &placeholder,
-                    scaled(14.0, 20.0, scale),
+                    scaled(15.0, 22.0, scale),
                     available,
                     glyphon::Attrs::new()
                         .family(glyphon::Family::SansSerif)
@@ -391,22 +522,25 @@ impl DocumentLayout {
                         y,
                         height: h,
                         color: palette.subdued,
+                        underlines: Vec::new(),
+                        links: Vec::new(),
                     });
-                    y += h + 4.0;
+                    y += h + 4.0 * d;
                 }
 
                 // Caption
                 if !caption.is_empty() {
-                    let buf = make_inline_buffer(
+                    let (buf, link_urls) = make_inline_buffer(
                         font_system,
                         caption,
-                        scaled(14.0, 20.0, scale),
+                        scaled(15.0, 22.0, scale),
                         available,
                         glyphon::Attrs::new()
                             .family(glyphon::Family::SansSerif)
                             .style(glyphon::Style::Italic),
                         palette.link,
                     );
+                    let (underlines, links) = collect_link_geometry(&buf, &link_urls);
                     let h = buffer_height(&buf);
                     if h > 0.0 {
                         self.blocks.push(LayoutBlock {
@@ -415,11 +549,13 @@ impl DocumentLayout {
                             y,
                             height: h,
                             color: palette.subdued,
+                            underlines,
+                            links,
                         });
                         y += h;
                     }
                 }
-                y + BLOCK_SPACING
+                y + m.block_spacing
             }
 
             Block::UnorderedList(items) => {
@@ -433,9 +569,10 @@ impl DocumentLayout {
                         left_offset,
                         palette,
                         scale,
+                        m,
                     );
                 }
-                y + BLOCK_SPACING * 0.5
+                y + m.block_spacing * 0.5
             }
 
             Block::OrderedList { items, start } => {
@@ -450,22 +587,25 @@ impl DocumentLayout {
                         left_offset,
                         palette,
                         scale,
+                        m,
                     );
                 }
-                y + BLOCK_SPACING * 0.5
+                y + m.block_spacing * 0.5
             }
 
             Block::BlockQuote(blocks) => {
                 // TODO(0.7): render vertical bar indicator on left edge
+                let quote_indent = QUOTE_INDENT * d;
                 for block in blocks {
                     y = self.layout_block(
                         font_system,
                         block,
                         content_width,
                         y,
-                        left_offset + QUOTE_INDENT,
+                        left_offset + quote_indent,
                         palette,
                         scale,
+                        m,
                     );
                 }
                 y
@@ -475,7 +615,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     code,
-                    scaled(15.0, 21.0, scale),
+                    scaled(16.5, 23.0, scale),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Monospace),
                 );
@@ -487,10 +627,12 @@ impl DocumentLayout {
                         y,
                         height: h,
                         color: palette.code,
+                        underlines: Vec::new(),
+                        links: Vec::new(),
                     });
                     y += h;
                 }
-                y + BLOCK_SPACING
+                y + m.block_spacing
             }
 
             Block::Table {
@@ -521,7 +663,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &text,
-                    scaled(15.0, 21.0, scale),
+                    scaled(16.5, 23.0, scale),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Monospace),
                 );
@@ -533,10 +675,12 @@ impl DocumentLayout {
                         y,
                         height: h,
                         color: palette.code,
+                        underlines: Vec::new(),
+                        links: Vec::new(),
                     });
                     y += h;
                 }
-                y + BLOCK_SPACING
+                y + m.block_spacing
             }
 
             Block::ThematicBreak => {
@@ -544,7 +688,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &rule,
-                    scaled(14.0, 20.0, scale),
+                    scaled(15.0, 22.0, scale),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Monospace),
                 );
@@ -556,10 +700,12 @@ impl DocumentLayout {
                         y,
                         height: h,
                         color: palette.separator,
+                        underlines: Vec::new(),
+                        links: Vec::new(),
                     });
                     y += h;
                 }
-                y + BLOCK_SPACING
+                y + m.block_spacing
             }
         }
     }
@@ -575,9 +721,11 @@ impl DocumentLayout {
         left_offset: f32,
         palette: &ColourPalette,
         scale: f32,
+        m: &LayoutMetrics,
     ) -> f32 {
-        let item_x = MARGIN_LEFT + left_offset + LIST_INDENT;
-        let item_width = (content_width - left_offset - LIST_INDENT).max(100.0);
+        let list_indent = LIST_INDENT * m.dpi_scale;
+        let item_x = m.margin_left + left_offset + list_indent;
+        let item_width = (content_width - left_offset - list_indent).max(100.0);
 
         let mut first = true;
         for block in &item.content {
@@ -586,14 +734,15 @@ impl DocumentLayout {
                 if let Block::Paragraph(inlines) = block {
                     let mut prefixed = vec![Inline::Text(prefix.to_string())];
                     prefixed.extend(inlines.iter().cloned());
-                    let buf = make_inline_buffer(
+                    let (buf, link_urls) = make_inline_buffer(
                         font_system,
                         &prefixed,
-                        scaled(18.0, 26.0, scale),
+                        scaled(20.0, 31.0, scale),
                         item_width,
-                        glyphon::Attrs::new().family(glyphon::Family::Serif),
+                        glyphon::Attrs::new().family(glyphon::Family::Name("ETBookOT")),
                         palette.link,
                     );
+                    let (underlines, links) = collect_link_geometry(&buf, &link_urls);
                     let h = buffer_height(&buf);
                     if h > 0.0 {
                         self.blocks.push(LayoutBlock {
@@ -602,8 +751,10 @@ impl DocumentLayout {
                             y,
                             height: h,
                             color: palette.foreground,
+                            underlines,
+                            links,
                         });
-                        y += h + 4.0;
+                        y += h + 4.0 * m.dpi_scale;
                     }
                     continue;
                 }
@@ -613,9 +764,10 @@ impl DocumentLayout {
                 block,
                 content_width,
                 y,
-                left_offset + LIST_INDENT,
+                left_offset + list_indent,
                 palette,
                 scale,
+                m,
             );
         }
         y
@@ -640,6 +792,8 @@ fn make_text_buffer(
     buf
 }
 
+/// Build a glyphon::Buffer from inlines with rich text spans.
+/// Returns `(buffer, link_urls)` where `link_urls` is the URL table for link geometry.
 fn make_inline_buffer(
     font_system: &mut glyphon::FontSystem,
     inlines: &[Inline],
@@ -647,8 +801,8 @@ fn make_inline_buffer(
     width: f32,
     base_attrs: glyphon::Attrs,
     link_color: glyphon::Color,
-) -> glyphon::Buffer {
-    let spans = inlines_to_rich_spans(inlines, base_attrs, link_color);
+) -> (glyphon::Buffer, Vec<String>) {
+    let (spans, link_urls) = inlines_to_rich_spans(inlines, base_attrs, link_color);
     let mut buf = glyphon::Buffer::new(font_system, metrics);
     buf.set_size(font_system, Some(width), None);
     if spans.is_empty() {
@@ -659,7 +813,7 @@ fn make_inline_buffer(
         buf.set_rich_text(font_system, refs, base_attrs, glyphon::Shaping::Advanced);
     }
     buf.shape_until_scroll(font_system, false);
-    buf
+    (buf, link_urls)
 }
 
 fn scaled(font_size: f32, line_height: f32, scale: f32) -> glyphon::Metrics {
@@ -674,20 +828,123 @@ fn buffer_height(buffer: &glyphon::Buffer) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Scaled layout constants passed through the layout tree.
+struct LayoutMetrics {
+    margin_left: f32,
+    block_spacing: f32,
+    heading_space: f32,
+    dpi_scale: f32,
+}
+
+/// Collect underline rects and link spans from a buffer.
+///
+/// Glyphs with metadata > 0 are links. The metadata value minus one indexes
+/// into `link_urls` to get the target URL.
+fn collect_link_geometry(
+    buffer: &glyphon::Buffer,
+    link_urls: &[String],
+) -> (Vec<UnderlineRect>, Vec<LinkSpan>) {
+    let mut underlines = Vec::new();
+    // Accumulate rects per link index, then convert to LinkSpans.
+    let mut link_rects: Vec<Vec<UnderlineRect>> = vec![Vec::new(); link_urls.len()];
+
+    for run in buffer.layout_runs() {
+        // Position the underline just below the baseline, cutting through
+        // descenders (g, y, p). The baseline sits at roughly 78% of line height.
+        let underline_y = run.line_top + run.line_height * 0.78;
+        let mut span_start: Option<f32> = None;
+        let mut span_end: f32 = 0.0;
+        let mut current_link: usize = 0; // metadata value of current span
+
+        for glyph in run.glyphs.iter() {
+            if glyph.metadata > 0 {
+                if span_start.is_none() || glyph.metadata != current_link {
+                    // Flush previous span if switching link
+                    if let Some(start) = span_start.take() {
+                        let rect = UnderlineRect {
+                            x: start,
+                            width: span_end - start,
+                            y: underline_y,
+                        };
+                        underlines.push(UnderlineRect {
+                            x: rect.x,
+                            width: rect.width,
+                            y: rect.y,
+                        });
+                        let idx = current_link - 1;
+                        if idx < link_rects.len() {
+                            link_rects[idx].push(rect);
+                        }
+                    }
+                    span_start = Some(glyph.x);
+                    current_link = glyph.metadata;
+                }
+                span_end = glyph.x + glyph.w;
+            } else if let Some(start) = span_start.take() {
+                let rect = UnderlineRect {
+                    x: start,
+                    width: span_end - start,
+                    y: underline_y,
+                };
+                underlines.push(UnderlineRect {
+                    x: rect.x,
+                    width: rect.width,
+                    y: rect.y,
+                });
+                let idx = current_link - 1;
+                if idx < link_rects.len() {
+                    link_rects[idx].push(rect);
+                }
+            }
+        }
+        if let Some(start) = span_start {
+            let rect = UnderlineRect {
+                x: start,
+                width: span_end - start,
+                y: underline_y,
+            };
+            underlines.push(UnderlineRect {
+                x: rect.x,
+                width: rect.width,
+                y: rect.y,
+            });
+            let idx = current_link - 1;
+            if idx < link_rects.len() {
+                link_rects[idx].push(rect);
+            }
+        }
+    }
+
+    let links = link_rects
+        .into_iter()
+        .zip(link_urls.iter())
+        .filter(|(rects, _)| !rects.is_empty())
+        .map(|(rects, url)| LinkSpan {
+            rects,
+            url: url.clone(),
+        })
+        .collect();
+
+    (underlines, links)
+}
+
 // ---------------------------------------------------------------------------
 // Inline → rich text spans
 // ---------------------------------------------------------------------------
 
+/// Convert inlines to rich text spans.
+/// Returns `(spans, link_urls)` where `link_urls[i]` is the URL for metadata `i + 1`.
 fn inlines_to_rich_spans<'a>(
     inlines: &[Inline],
     base: glyphon::Attrs<'a>,
     link_color: glyphon::Color,
-) -> Vec<(String, glyphon::Attrs<'a>)> {
+) -> (Vec<(String, glyphon::Attrs<'a>)>, Vec<String>) {
     let mut spans = Vec::new();
+    let mut link_urls = Vec::new();
     for inline in inlines {
-        inline_to_span(inline, base, link_color, &mut spans);
+        inline_to_span(inline, base, link_color, &mut spans, &mut link_urls);
     }
-    spans
+    (spans, link_urls)
 }
 
 fn inline_to_span<'a>(
@@ -695,6 +952,7 @@ fn inline_to_span<'a>(
     attrs: glyphon::Attrs<'a>,
     link_color: glyphon::Color,
     spans: &mut Vec<(String, glyphon::Attrs<'a>)>,
+    link_urls: &mut Vec<String>,
 ) {
     match inline {
         Inline::Text(t) => {
@@ -705,20 +963,25 @@ fn inline_to_span<'a>(
         Inline::Strong(children) => {
             let bold = attrs.weight(glyphon::Weight::BOLD);
             for child in children {
-                inline_to_span(child, bold, link_color, spans);
+                inline_to_span(child, bold, link_color, spans, link_urls);
             }
         }
         Inline::Emphasis(children) => {
             let italic = attrs.style(glyphon::Style::Italic);
             for child in children {
-                inline_to_span(child, italic, link_color, spans);
+                inline_to_span(child, italic, link_color, spans, link_urls);
             }
         }
-        Inline::Link { content, .. } => {
-            // TODO(0.12): make links interactive and navigable
-            let link = attrs.color(link_color);
+        Inline::Link { content, url } => {
+            let link_index = link_urls.len();
+            link_urls.push(url.clone());
+            let link = attrs.color(link_color).metadata(link_index + 1);
             for child in content {
-                inline_to_span(child, link, link_color, spans);
+                inline_to_span(child, link, link_color, spans, link_urls);
+            }
+            // Append an external link indicator for non-Wikipedia links.
+            if !is_wikipedia_link(url) {
+                spans.push(("\u{2009}\u{2197}".to_string(), link));
             }
         }
         Inline::Code(t) => {
@@ -730,7 +993,7 @@ fn inline_to_span<'a>(
         Inline::Superscript(children) | Inline::Subscript(children) => {
             // TODO(0.14): proper super/subscript vertical positioning
             for child in children {
-                inline_to_span(child, attrs, link_color, spans);
+                inline_to_span(child, attrs, link_color, spans, link_urls);
             }
         }
     }
@@ -766,6 +1029,14 @@ fn collect_inline_text(inline: &Inline, out: &mut String) {
         }
         Inline::Code(t) => out.push_str(t),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation helpers
+// ---------------------------------------------------------------------------
+
+fn is_wikipedia_link(url: &str) -> bool {
+    url.contains("wikipedia.org/wiki/")
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +1223,151 @@ fn a11y_skip_children(block: &Block, next_id: &mut u64) {
 }
 
 // ---------------------------------------------------------------------------
+// Rectangle renderer — for underlines and other solid colour rects
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct RectVertex {
+    position: [f32; 2],
+    color: [f32; 4],
+}
+
+struct ColoredRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: [f32; 4],
+}
+
+struct RectRenderer {
+    pipeline: wgpu::RenderPipeline,
+    vertex_buffer: wgpu::Buffer,
+    capacity: usize,
+}
+
+impl RectRenderer {
+    const INITIAL_CAPACITY: usize = 512;
+
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rect_shader"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
+                "rect.wgsl"
+            ))),
+        });
+
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rect_pipeline_layout"),
+                bind_group_layouts: &[],
+                push_constant_ranges: &[],
+            });
+
+        let pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("rect_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<RectVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
+                    }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rect_vertex_buffer"),
+            size: (Self::INITIAL_CAPACITY * 6 * std::mem::size_of::<RectVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            pipeline,
+            vertex_buffer,
+            capacity: Self::INITIAL_CAPACITY,
+        }
+    }
+
+    fn draw<'a>(
+        &'a mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'a>,
+        rects: &[ColoredRect],
+        viewport_width: f32,
+        viewport_height: f32,
+    ) {
+        if rects.is_empty() {
+            return;
+        }
+
+        let mut vertices: Vec<RectVertex> = Vec::with_capacity(rects.len() * 6);
+        for rect in rects {
+            // Convert pixel coords to NDC: x in [0, width] → [-1, 1], y in [0, height] → [1, -1]
+            let x0 = rect.x / viewport_width * 2.0 - 1.0;
+            let x1 = (rect.x + rect.width) / viewport_width * 2.0 - 1.0;
+            let y0 = 1.0 - rect.y / viewport_height * 2.0;
+            let y1 = 1.0 - (rect.y + rect.height) / viewport_height * 2.0;
+            let c = rect.color;
+            // Two triangles per rect
+            vertices.push(RectVertex { position: [x0, y0], color: c });
+            vertices.push(RectVertex { position: [x1, y0], color: c });
+            vertices.push(RectVertex { position: [x0, y1], color: c });
+            vertices.push(RectVertex { position: [x0, y1], color: c });
+            vertices.push(RectVertex { position: [x1, y0], color: c });
+            vertices.push(RectVertex { position: [x1, y1], color: c });
+        }
+
+        // Grow buffer if needed
+        let required = vertices.len();
+        if required > self.capacity * 6 {
+            self.capacity = required / 6 + 64;
+            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rect_vertex_buffer"),
+                size: (self.capacity * 6 * std::mem::size_of::<RectVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+
+        queue.write_buffer(
+            &self.vertex_buffer,
+            0,
+            bytemuck::cast_slice(&vertices),
+        );
+
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.draw(0..vertices.len() as u32, 0..1);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GPU + text rendering state
 // ---------------------------------------------------------------------------
 
@@ -968,11 +1384,17 @@ struct RenderState {
     viewport: glyphon::Viewport,
     layout: DocumentLayout,
     status_buffer: glyphon::Buffer,
+    rect_renderer: RectRenderer,
 }
 
 // ---------------------------------------------------------------------------
 // App — winit ApplicationHandler
 // ---------------------------------------------------------------------------
+
+struct NavigationResult {
+    uri: String,
+    document: Document,
+}
 
 pub(crate) struct App {
     content: ViewContent,
@@ -986,10 +1408,17 @@ pub(crate) struct App {
     /// Index into `DocumentLayout::heading_indices` for the focused heading.
     focused_heading: Option<usize>,
     font_scale: f32,
+    dpi_scale: f32,
+    /// Current mouse position in physical pixels.
+    cursor_pos: (f32, f32),
+    /// Channel for receiving navigation results from async fetches.
+    nav_sender: std::sync::mpsc::Sender<NavigationResult>,
+    nav_receiver: std::sync::mpsc::Receiver<NavigationResult>,
 }
 
 impl App {
     pub(crate) fn new(content: ViewContent, uri: String) -> Self {
+        let (nav_sender, nav_receiver) = std::sync::mpsc::channel();
         Self {
             content,
             uri,
@@ -1001,6 +1430,10 @@ impl App {
             modifiers: ModifiersState::empty(),
             focused_heading: None,
             font_scale: SCALE_DEFAULT,
+            dpi_scale: 1.0,
+            cursor_pos: (0.0, 0.0),
+            nav_sender,
+            nav_receiver,
         }
     }
 
@@ -1016,7 +1449,8 @@ impl App {
 
     fn clamp_scroll(&mut self) {
         let Some(render) = &self.render else { return };
-        let viewport_h = render.config.height as f32 - STATUS_BAR_HEIGHT;
+        let status_h = STATUS_BAR_HEIGHT * self.dpi_scale;
+        let viewport_h = render.config.height as f32 - status_h;
         let max = (render.layout.total_height - viewport_h).max(0.0);
         self.scroll_offset = self.scroll_offset.clamp(0.0, max);
     }
@@ -1028,13 +1462,24 @@ impl App {
             ColourMode::HighContrast => "High Contrast",
         };
         let scale_pct = (self.font_scale * 100.0).round() as u32;
-        format!("{} \u{00b7} {} \u{00b7} {}%", self.uri, mode, scale_pct)
+        let status_code = self
+            .content
+            .document
+            .as_ref()
+            .map(|d| d.status.to_string())
+            .unwrap_or_default();
+        format!(
+            "{} \u{00b7} {} \u{00b7} {} \u{00b7} {}%",
+            self.uri, status_code, mode, scale_pct
+        )
     }
 
     fn rebuild_status_bar(&mut self) {
         let text = self.status_text();
+        let d = self.dpi_scale;
         let Some(render) = &mut self.render else { return };
-        let width = render.config.width as f32 - MARGIN_LEFT * 2.0;
+        let margin_left = MARGIN_LEFT * d;
+        let width = render.config.width as f32 - margin_left * 2.0;
         render.status_buffer.set_text(
             &mut render.font_system,
             &text,
@@ -1059,6 +1504,7 @@ impl App {
                 render.config.width as f32,
                 &palette,
                 self.font_scale,
+                self.dpi_scale,
             )
         } else {
             DocumentLayout::new()
@@ -1095,6 +1541,93 @@ impl App {
         } else {
             A11Y_ROOT
         }
+    }
+
+    /// Hit-test the current cursor position against link spans.
+    /// Returns the URL of the link under the cursor, if any.
+    fn hit_test_link(&self) -> Option<&str> {
+        let Some(render) = &self.render else {
+            return None;
+        };
+        let (cx, cy) = self.cursor_pos;
+        let status_h = STATUS_BAR_HEIGHT * self.dpi_scale;
+        let content_bottom = render.config.height as f32 - status_h;
+
+        // Ignore cursor in status bar area.
+        if cy >= content_bottom {
+            return None;
+        }
+
+        let doc_y = cy + self.scroll_offset;
+
+        for block in &render.layout.blocks {
+            // Quick bounds check on the block.
+            let block_top = block.y;
+            let block_bottom = block.y + block.height;
+            if doc_y < block_top || doc_y > block_bottom {
+                continue;
+            }
+            // x must be within the block's horizontal extent.
+            // Content width is implied by the buffer; use a generous check.
+            if cx < block.x {
+                continue;
+            }
+
+            // Check link spans within this block.
+            let local_y = doc_y - block.y;
+            let local_x = cx - block.x;
+            for link in &block.links {
+                for rect in &link.rects {
+                    // The rect.y is relative to block top, at the underline position.
+                    // The clickable area extends from the line top to the underline.
+                    // Approximate the line top as rect.y minus line_height.
+                    // A simpler approach: use a generous vertical band around the rect.
+                    let line_height_approx = 28.0 * self.dpi_scale;
+                    let rect_top = (rect.y - line_height_approx).max(0.0);
+                    let rect_bottom = rect.y + 2.0;
+                    if local_x >= rect.x
+                        && local_x <= rect.x + rect.width
+                        && local_y >= rect_top
+                        && local_y <= rect_bottom
+                    {
+                        return Some(&link.url);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn navigate(&mut self, url: String) {
+        if is_wikipedia_link(&url) {
+            self.navigate_internal(url);
+        } else {
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+        }
+    }
+
+    fn navigate_internal(&mut self, url: String) {
+        let tx = self.nav_sender.clone();
+        self.uri = url.clone();
+        self.rebuild_status_bar();
+        if let Some(r) = &self.render {
+            r.window.request_redraw();
+        }
+
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+            rt.block_on(async {
+                let protocol = crate::protocols::web::WebProtocol::fetch(&url).await;
+                let mut capture = ViewContent::new();
+                protocol.build(&mut capture);
+                if let Some(document) = capture.document {
+                    let _ = tx.send(NavigationResult {
+                        uri: url,
+                        document,
+                    });
+                }
+            });
+        });
     }
 }
 
@@ -1144,8 +1677,14 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             .expect("surface not supported by adapter");
         surface.configure(&device, &config);
 
+        // DPI scale
+        self.dpi_scale = window.scale_factor() as f32;
+
         // Text rendering setup
         let mut font_system = glyphon::FontSystem::new();
+        font_system.db_mut().load_font_data(ET_BOOK_ROMAN.to_vec());
+        font_system.db_mut().load_font_data(ET_BOOK_BOLD.to_vec());
+        font_system.db_mut().load_font_data(ET_BOOK_ITALIC.to_vec());
         let swash_cache = glyphon::SwashCache::new();
         let cache = glyphon::Cache::new(&device);
         let mut text_atlas =
@@ -1158,21 +1697,34 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
         );
         let viewport = glyphon::Viewport::new(&device, &cache);
 
+        // Rectangle renderer (for underlines)
+        let rect_renderer = RectRenderer::new(&device, config.format);
+
         // Build document layout
         let palette = self.colour_mode.palette();
         let layout = if let Some(doc) = &self.content.document {
-            DocumentLayout::build(doc, &mut font_system, config.width as f32, &palette, self.font_scale)
+            DocumentLayout::build(
+                doc,
+                &mut font_system,
+                config.width as f32,
+                &palette,
+                self.font_scale,
+                self.dpi_scale,
+            )
         } else {
             DocumentLayout::new()
         };
 
         // Status bar
+        let d = self.dpi_scale;
         let status_text = self.status_text();
-        let status_width = config.width as f32 - MARGIN_LEFT * 2.0;
+        let margin_left = MARGIN_LEFT * d;
+        let status_width = config.width as f32 - margin_left * 2.0;
+        let status_metrics = glyphon::Metrics::new(14.0 * d, 20.0 * d);
         let status_buffer = make_text_buffer(
             &mut font_system,
             &status_text,
-            glyphon::Metrics::new(13.0, 18.0),
+            status_metrics,
             status_width,
             glyphon::Attrs::new().family(glyphon::Family::SansSerif),
         );
@@ -1190,6 +1742,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             viewport,
             layout,
             status_buffer,
+            rect_renderer,
         });
     }
 
@@ -1207,6 +1760,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     accesskit::Action::Focus => {
                         // Find which heading this NodeId corresponds to
                         if let Some(doc) = &self.content.document {
+                            let margin_top = MARGIN_TOP * self.dpi_scale;
                             let mut heading_idx = 0usize;
                             let mut next_id = 1u64;
                             for block in &doc.blocks {
@@ -1226,7 +1780,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                                                     render.layout.blocks.get(bi)
                                                 {
                                                     self.scroll_offset =
-                                                        (block.y - MARGIN_TOP).max(0.0);
+                                                        (block.y - margin_top).max(0.0);
                                                 }
                                             }
                                         }
@@ -1246,6 +1800,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     accesskit::Action::ScrollIntoView => {
                         // Same as Focus for headings
                         if let Some(doc) = &self.content.document {
+                            let margin_top = MARGIN_TOP * self.dpi_scale;
                             let mut next_id = 1u64;
                             for (i, block) in doc.blocks.iter().enumerate() {
                                 let bid = next_id;
@@ -1255,7 +1810,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                                         if let Some(lb) = render.layout.blocks.get(i)
                                         {
                                             self.scroll_offset =
-                                                (lb.y - MARGIN_TOP).max(0.0);
+                                                (lb.y - margin_top).max(0.0);
                                             self.clamp_scroll();
                                         }
                                     }
@@ -1269,14 +1824,14 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         }
                     }
                     accesskit::Action::ScrollDown => {
-                        self.scroll_offset += SCROLL_STEP;
+                        self.scroll_offset += SCROLL_STEP * self.dpi_scale;
                         self.clamp_scroll();
                         if let Some(r) = &self.render {
                             r.window.request_redraw();
                         }
                     }
                     accesskit::Action::ScrollUp => {
-                        self.scroll_offset -= SCROLL_STEP;
+                        self.scroll_offset -= SCROLL_STEP * self.dpi_scale;
                         self.clamp_scroll();
                         if let Some(r) = &self.render {
                             r.window.request_redraw();
@@ -1302,6 +1857,35 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             }
         }
 
+        // Handle cursor/click events before taking the long-lived mutable
+        // borrow of self.render, since hit_test_link borrows self immutably.
+        match &event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x as f32, position.y as f32);
+                let over_link = self.hit_test_link().is_some();
+                let cursor = if over_link {
+                    winit::window::CursorIcon::Pointer
+                } else {
+                    winit::window::CursorIcon::Default
+                };
+                if let Some(r) = &self.render {
+                    r.window.set_cursor(cursor);
+                }
+                return;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                if let Some(url) = self.hit_test_link().map(|s| s.to_string()) {
+                    self.navigate(url);
+                }
+                return;
+            }
+            _ => {}
+        }
+
         let Some(render) = &mut self.render else {
             return;
         };
@@ -1313,21 +1897,29 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 self.modifiers = new_modifiers.state();
             }
 
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // dpi_scale is NOT updated here.
+                // Resized fires next and detects the mismatch → rebuild_layout.
+            }
+
             WindowEvent::Resized(new_size) => {
                 render.config.width = new_size.width.max(1);
                 render.config.height = new_size.height.max(1);
                 render.surface.configure(&render.device, &render.config);
-                let palette = self.colour_mode.palette();
-                if let Some(doc) = &self.content.document {
-                    render.layout = DocumentLayout::build(
-                        doc,
+                // Full rebuild on DPI change to re-shape at new scale;
+                // otherwise just reflow (fast line-breaking only).
+                let new_dpi = render.window.scale_factor() as f32;
+                if (new_dpi - self.dpi_scale).abs() > f32::EPSILON {
+                    self.dpi_scale = new_dpi;
+                    self.rebuild_layout();
+                } else {
+                    render.layout.reflow(
                         &mut render.font_system,
                         render.config.width as f32,
-                        &palette,
-                        self.font_scale,
+                        self.dpi_scale,
                     );
+                    self.rebuild_status_bar();
                 }
-                self.rebuild_status_bar();
                 self.clamp_scroll();
                 if let Some(r) = &self.render {
                     r.window.request_redraw();
@@ -1335,9 +1927,10 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
+                let scroll_step = SCROLL_STEP * self.dpi_scale;
                 match delta {
                     MouseScrollDelta::LineDelta(_, y) => {
-                        self.scroll_offset -= y * SCROLL_STEP;
+                        self.scroll_offset -= y * scroll_step;
                     }
                     MouseScrollDelta::PixelDelta(pos) => {
                         self.scroll_offset -= pos.y as f32;
@@ -1351,7 +1944,9 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
 
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 if key_ev.state == ElementState::Pressed {
-                    let viewport_h = render.config.height as f32 - STATUS_BAR_HEIGHT;
+                    let status_h = STATUS_BAR_HEIGHT * self.dpi_scale;
+                    let viewport_h = render.config.height as f32 - status_h;
+                    let scroll_step = SCROLL_STEP * self.dpi_scale;
 
                     // Ctrl / Cmd + character shortcuts
                     if let Key::Character(ref c) = key_ev.logical_key {
@@ -1435,7 +2030,8 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                                         if let Some(block) =
                                             render.layout.blocks.get(bi)
                                         {
-                                            let target = block.y - MARGIN_TOP;
+                                            let margin_top = MARGIN_TOP * self.dpi_scale;
+                                            let target = block.y - margin_top;
                                             self.scroll_offset = target.max(0.0);
                                         }
                                     }
@@ -1447,10 +2043,10 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                             self.focused_heading = None;
                         }
                         Key::Named(NamedKey::ArrowUp) => {
-                            self.scroll_offset -= SCROLL_STEP;
+                            self.scroll_offset -= scroll_step;
                         }
                         Key::Named(NamedKey::ArrowDown) => {
-                            self.scroll_offset += SCROLL_STEP;
+                            self.scroll_offset += scroll_step;
                         }
                         Key::Named(NamedKey::PageUp) => {
                             self.scroll_offset -= viewport_h * SCROLL_PAGE_FACTOR;
@@ -1481,6 +2077,10 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
 
             WindowEvent::RedrawRequested => {
                 let palette = self.colour_mode.palette();
+                let d = self.dpi_scale;
+                let status_h = STATUS_BAR_HEIGHT * d;
+                let margin_left = MARGIN_LEFT * d;
+                let status_padding = STATUS_BAR_PADDING * d;
 
                 render.viewport.update(
                     &render.queue,
@@ -1495,19 +2095,20 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     render.layout.heading_indices.get(hi).copied()
                 });
 
-                // Collect visible text areas — document blocks offset
-                // below status bar.
+                // Collect visible text areas — document blocks start at y=0,
+                // status bar is at the bottom.
+                let viewport_w = render.config.width as f32;
                 let viewport_h = render.config.height as f32;
-                let doc_top = STATUS_BAR_HEIGHT;
+                let content_bottom = viewport_h - status_h;
                 let mut visible: Vec<glyphon::TextArea> = render
                     .layout
                     .blocks
                     .iter()
                     .enumerate()
                     .filter(|(_, b)| {
-                        let top = b.y - self.scroll_offset + doc_top;
+                        let top = b.y - self.scroll_offset;
                         let bottom = top + b.height;
-                        bottom > doc_top && top < viewport_h
+                        bottom > 0.0 && top < content_bottom
                     })
                     .map(|(i, b)| {
                         let color = if Some(i) == focused_block_index {
@@ -1518,13 +2119,13 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         glyphon::TextArea {
                             buffer: &b.buffer,
                             left: b.x,
-                            top: b.y - self.scroll_offset + doc_top,
+                            top: b.y - self.scroll_offset,
                             scale: 1.0,
                             bounds: glyphon::TextBounds {
                                 left: 0,
-                                top: doc_top as i32,
+                                top: 0,
                                 right: render.config.width as i32,
-                                bottom: render.config.height as i32,
+                                bottom: content_bottom as i32,
                             },
                             default_color: color,
                             custom_glyphs: &[],
@@ -1532,17 +2133,46 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     })
                     .collect();
 
-                // Status bar — fixed at top, not affected by scroll.
+                // Collect underline rects for visible blocks
+                let link_rgba = [
+                    palette.link.r() as f32 / 255.0,
+                    palette.link.g() as f32 / 255.0,
+                    palette.link.b() as f32 / 255.0,
+                    palette.link.a() as f32 / 255.0,
+                ];
+                let mut underline_rects: Vec<ColoredRect> = Vec::new();
+                for b in render.layout.blocks.iter() {
+                    let block_top = b.y - self.scroll_offset;
+                    let block_bottom = block_top + b.height;
+                    if block_bottom <= 0.0 || block_top >= content_bottom {
+                        continue;
+                    }
+                    for u in &b.underlines {
+                        let uy = block_top + u.y;
+                        if uy >= 0.0 && uy < content_bottom {
+                            underline_rects.push(ColoredRect {
+                                x: b.x + u.x,
+                                y: uy,
+                                width: u.width,
+                                height: 1.0 * d,
+                                color: link_rgba,
+                            });
+                        }
+                    }
+                }
+
+                // Status bar — fixed at bottom, not affected by scroll.
+                let status_top = viewport_h - status_h + status_padding;
                 visible.push(glyphon::TextArea {
                     buffer: &render.status_buffer,
-                    left: MARGIN_LEFT,
-                    top: STATUS_BAR_PADDING,
+                    left: margin_left,
+                    top: status_top,
                     scale: 1.0,
                     bounds: glyphon::TextBounds {
                         left: 0,
-                        top: 0,
+                        top: (viewport_h - status_h) as i32,
                         right: render.config.width as i32,
-                        bottom: STATUS_BAR_HEIGHT as i32,
+                        bottom: render.config.height as i32,
                     },
                     default_color: palette.subdued,
                     custom_glyphs: &[],
@@ -1592,6 +2222,16 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         .text_renderer
                         .render(&render.text_atlas, &render.viewport, &mut pass)
                         .unwrap();
+
+                    // Underlines on top of text
+                    render.rect_renderer.draw(
+                        &render.device,
+                        &render.queue,
+                        &mut pass,
+                        &underline_rects,
+                        viewport_w,
+                        viewport_h,
+                    );
                 }
 
                 render.queue.submit(Some(encoder.finish()));
@@ -1600,6 +2240,20 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             }
 
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Ok(result) = self.nav_receiver.try_recv() {
+            self.content.document = Some(result.document);
+            self.uri = result.uri;
+            self.scroll_offset = 0.0;
+            self.focused_heading = None;
+            self.rebuild_layout();
+            self.clamp_scroll();
+            if let Some(r) = &self.render {
+                r.window.request_redraw();
+            }
         }
     }
 }
@@ -1617,11 +2271,11 @@ mod tests {
     }
 
     #[test]
-    fn test_light_palette_white_background() {
+    fn test_light_palette_warm_background() {
         let p = ColourMode::Light.palette();
-        assert_eq!(p.background.r, 1.0);
-        assert_eq!(p.background.g, 1.0);
-        assert_eq!(p.background.b, 1.0);
+        assert_eq!(p.background.r, 0.98);
+        assert_eq!(p.background.g, 0.976);
+        assert_eq!(p.background.b, 0.957);
     }
 
     #[test]
@@ -1734,6 +2388,7 @@ mod tests {
 
     fn sample_doc() -> wallets_core::Document {
         wallets_core::Document {
+            status: wallets_core::ProtocolStatus::ok("test"),
             title: "Test Document".to_string(),
             subtitle: None,
             byline: None,
@@ -1852,6 +2507,26 @@ mod tests {
         assert!(text.contains("hello://"), "should contain URI");
         assert!(text.contains("Light"), "should contain colour mode name");
         assert!(text.contains("100%"), "should contain scale percentage");
+    }
+
+    #[test]
+    fn test_status_text_includes_status_code() {
+        let mut content = ViewContent::new();
+        content.document = Some(wallets_core::Document {
+            status: wallets_core::ProtocolStatus::ok("https"),
+            title: "Test".to_string(),
+            subtitle: None,
+            byline: None,
+            toc: Vec::new(),
+            blocks: Vec::new(),
+            references: Vec::new(),
+        });
+        let app = App::new(content, "https://example.com".to_string());
+        let text = app.status_text();
+        assert!(
+            text.contains("https-2000"),
+            "status text should include protocol status code, got: {text}"
+        );
     }
 
     #[test]

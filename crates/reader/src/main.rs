@@ -31,6 +31,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn print_document(doc: &Document) {
+    println!("STATUS: {}", doc.status);
     println!("TITLE: {}", doc.title);
     if let Some(sub) = &doc.subtitle {
         println!("SUBTITLE: {sub}");

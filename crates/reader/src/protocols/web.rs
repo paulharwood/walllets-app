@@ -1,7 +1,8 @@
 use scraper::{ElementRef, Html, Selector};
 use std::time::Duration;
 use wallets_core::{
-    Block, Byline, Document, Inline, ListItem, Protocol, Reference, TocEntry, ViewToolkit,
+    Block, Byline, Document, Inline, ListItem, Protocol, ProtocolStatus, Reference, TocEntry,
+    ViewToolkit,
 };
 
 /// The HTTPS protocol. Fetches a web page, parses HTML, and extracts
@@ -12,22 +13,71 @@ pub(crate) struct WebProtocol {
 
 impl WebProtocol {
     /// Fetch a URL and extract its content into a Document.
-    pub(crate) async fn fetch(url: &str) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
+    /// Never returns an error — all failures are encoded as status-coded documents.
+    pub(crate) async fn fetch(url: &str) -> Self {
+        let client = match reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (compatible; WalletsReader/0.1; +https://github.com/paulharwood/wallets-app)")
             .timeout(Duration::from_secs(30))
-            .build()?;
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return Self { document: error_document(url, ProtocolStatus::protocol_error("https", vec![e.to_string()])) },
+        };
 
-        let response = client.get(url).send().await?;
+        let response = match client.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let status = if e.is_timeout() {
+                    ProtocolStatus::timeout("https")
+                } else {
+                    ProtocolStatus::protocol_error("https", vec![e.to_string()])
+                };
+                return Self { document: error_document(url, status) };
+            }
+        };
 
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!("HTTP {status} for {url}");
+        let http_status = response.status();
+        if !http_status.is_success() {
+            let status = match http_status.as_u16() {
+                404 => ProtocolStatus::not_found("https"),
+                403 => ProtocolStatus::forbidden("https"),
+                401 => ProtocolStatus::unauthorized("https"),
+                400..=499 => {
+                    let mut s = ProtocolStatus::not_found("https");
+                    s.message = format!("HTTP {http_status}");
+                    s
+                }
+                500..=599 => ProtocolStatus::upstream_error("https", vec![format!("HTTP {http_status}")]),
+                _ => ProtocolStatus::protocol_error("https", vec![format!("HTTP {http_status}")]),
+            };
+            return Self { document: error_document(url, status) };
         }
 
-        let html = response.text().await?;
+        let html = match response.text().await {
+            Ok(h) => h,
+            Err(e) => return Self { document: error_document(url, ProtocolStatus::protocol_error("https", vec![e.to_string()])) },
+        };
+
         let document = extract_wikipedia(&html, url);
-        Ok(Self { document })
+        Self { document }
+    }
+}
+
+/// Build an error document for a given URL and status.
+fn error_document(url: &str, status: ProtocolStatus) -> Document {
+    let message = format!("{}: {}", status, url);
+    let mut detail_blocks: Vec<Block> = vec![Block::Paragraph(vec![Inline::Text(message)])];
+    for d in &status.detail {
+        detail_blocks.push(Block::Paragraph(vec![Inline::Text(d.clone())]));
+    }
+    Document {
+        status,
+        title: String::new(),
+        subtitle: None,
+        byline: None,
+        toc: Vec::new(),
+        blocks: detail_blocks,
+        references: Vec::new(),
     }
 }
 
@@ -61,7 +111,9 @@ fn extract_wikipedia(html: &str, url: &str) -> Document {
     // lives under #mw-content-text.
     let content_sel = Selector::parse("#mw-content-text .mw-parser-output").unwrap();
     let fallback_sel = Selector::parse(".mw-parser-output").unwrap();
-    let content_el = doc.select(&content_sel).next().or_else(|| doc.select(&fallback_sel).next());
+    let primary = doc.select(&content_sel).next();
+    let used_fallback = primary.is_none();
+    let content_el = primary.or_else(|| doc.select(&fallback_sel).next());
     if let Some(content) = content_el {
         extract_content(content, url, &mut blocks, &mut toc, &mut references);
     }
@@ -70,9 +122,25 @@ fn extract_wikipedia(html: &str, url: &str) -> Document {
         blocks.push(Block::Paragraph(vec![Inline::Text(
             "Content could not be extracted from this page.".to_string(),
         )]));
+        return Document {
+            status: ProtocolStatus::extraction_failed("https", vec![format!("No content blocks extracted from {url}")]),
+            title,
+            subtitle: None,
+            byline,
+            toc,
+            blocks,
+            references,
+        };
     }
 
+    let status = if used_fallback {
+        ProtocolStatus::partial("https", vec!["used fallback selector".to_string()])
+    } else {
+        ProtocolStatus::ok("https")
+    };
+
     Document {
+        status,
         title,
         subtitle: None,
         byline,
@@ -1058,5 +1126,72 @@ mod tests {
                 "caption should contain 'Rust programming language logo', got '{caption_text}'"
             );
         }
+    }
+
+    // Status code tests (0.17)
+
+    #[test]
+    fn test_status_ok_on_successful_extraction() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+        // FIXTURE_HTML uses bare .mw-parser-output (no #mw-content-text wrapper),
+        // so it hits the fallback selector → Partial status.
+        assert_eq!(doc.status.scheme, "https");
+        assert_eq!(doc.status.code, 2100, "bare .mw-parser-output should produce Partial status");
+    }
+
+    #[test]
+    fn test_status_ok_on_primary_selector() {
+        let doc = extract_wikipedia(MULTI_PARSER_OUTPUT_HTML, FIXTURE_URL);
+        assert_eq!(doc.status.code, 2000, "primary selector hit should produce OK");
+        assert_eq!(doc.status.message, "OK");
+    }
+
+    #[test]
+    fn test_status_extraction_failed_no_content() {
+        let html = r#"<!DOCTYPE html>
+<html>
+<head><title>Empty - Wikipedia</title></head>
+<body>
+<h1 id="firstHeading">Empty Page</h1>
+<div class="some-other-class"><p>Not in parser output.</p></div>
+</body>
+</html>"#;
+
+        let doc = extract_wikipedia(html, FIXTURE_URL);
+        assert_eq!(doc.status.code, 2503, "no content should produce Extraction Failed");
+        assert_eq!(doc.status.scheme, "https");
+    }
+
+    #[test]
+    fn test_status_partial_on_fallback() {
+        // No #mw-content-text wrapper — fallback selector used
+        let html = r#"<!DOCTYPE html>
+<html>
+<head><title>Test - Wikipedia</title></head>
+<body>
+<h1 id="firstHeading">Test</h1>
+<div class="mw-parser-output">
+  <p>Fallback content.</p>
+</div>
+</body>
+</html>"#;
+
+        let doc = extract_wikipedia(html, FIXTURE_URL);
+        assert_eq!(doc.status.code, 2100, "fallback selector should produce Partial status");
+        assert!(doc.status.detail.iter().any(|d| d.contains("fallback")));
+    }
+
+    #[test]
+    fn test_error_document_structure() {
+        let status = ProtocolStatus::not_found("https");
+        let doc = error_document("https://example.com/nope", status);
+        assert_eq!(doc.status.code, 2400);
+        assert!(!doc.blocks.is_empty());
+        let text = plain_text_from_inlines(match &doc.blocks[0] {
+            Block::Paragraph(inlines) => inlines,
+            other => panic!("expected Paragraph, got {other:?}"),
+        });
+        assert!(text.contains("Not Found"));
+        assert!(text.contains("example.com"));
     }
 }

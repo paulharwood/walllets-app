@@ -2539,6 +2539,7 @@ dependencies = [
  "accesskit",
  "accesskit_winit",
  "anyhow",
+ "bytemuck",
  "cosmic-text",
  "glyphon",
  "html5ever",

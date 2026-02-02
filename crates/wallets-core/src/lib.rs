@@ -1,4 +1,119 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+// ---------------------------------------------------------------------------
+// Protocol status codes
+// ---------------------------------------------------------------------------
+
+/// Universal status code for protocol operations.
+///
+/// Uses 2000-series codes to avoid confusion with HTTP status codes.
+/// Every Document carries a ProtocolStatus describing how it was produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProtocolStatus {
+    pub scheme: String,
+    pub code: u16,
+    pub message: String,
+    pub detail: Vec<String>,
+}
+
+impl ProtocolStatus {
+    /// OK — fully extracted.
+    pub fn ok(scheme: &str) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2000,
+            message: "OK".to_string(),
+            detail: Vec::new(),
+        }
+    }
+
+    /// Partial — extracted with warnings.
+    pub fn partial(scheme: &str, detail: Vec<String>) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2100,
+            message: "Partial".to_string(),
+            detail,
+        }
+    }
+
+    /// Not found.
+    pub fn not_found(scheme: &str) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2400,
+            message: "Not Found".to_string(),
+            detail: Vec::new(),
+        }
+    }
+
+    /// Unauthorized.
+    pub fn unauthorized(scheme: &str) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2401,
+            message: "Unauthorized".to_string(),
+            detail: Vec::new(),
+        }
+    }
+
+    /// Forbidden.
+    pub fn forbidden(scheme: &str) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2403,
+            message: "Forbidden".to_string(),
+            detail: Vec::new(),
+        }
+    }
+
+    /// Protocol error.
+    pub fn protocol_error(scheme: &str, detail: Vec<String>) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2500,
+            message: "Protocol Error".to_string(),
+            detail,
+        }
+    }
+
+    /// Upstream error.
+    pub fn upstream_error(scheme: &str, detail: Vec<String>) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2501,
+            message: "Upstream Error".to_string(),
+            detail,
+        }
+    }
+
+    /// Timeout.
+    pub fn timeout(scheme: &str) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2502,
+            message: "Timeout".to_string(),
+            detail: Vec::new(),
+        }
+    }
+
+    /// Extraction failed.
+    pub fn extraction_failed(scheme: &str, detail: Vec<String>) -> Self {
+        Self {
+            scheme: scheme.to_string(),
+            code: 2503,
+            message: "Extraction Failed".to_string(),
+            detail,
+        }
+    }
+}
+
+impl fmt::Display for ProtocolStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{} {}", self.scheme, self.code, self.message)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // View ↔ Protocol interface
@@ -13,8 +128,9 @@ pub trait ViewToolkit {
     fn set_document(&mut self, doc: Document);
 
     /// Convenience: display plain text as a single-paragraph document.
-    fn display_text(&mut self, text: &str) {
+    fn display_text(&mut self, scheme: &str, text: &str) {
         self.set_document(Document {
+            status: ProtocolStatus::ok(scheme),
             title: String::new(),
             subtitle: None,
             byline: None,
@@ -40,6 +156,8 @@ pub trait Protocol {
 /// See docs/VIEW_SCHEMA.md § Document Envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    /// Protocol status code describing how the document was produced.
+    pub status: ProtocolStatus,
     /// Document title. Rendered prominently by the View.
     pub title: String,
     /// Optional subtitle or deck.
@@ -191,7 +309,7 @@ mod tests {
     #[test]
     fn test_display_text_creates_single_paragraph_document() {
         let mut toolkit = CaptureToolkit::new();
-        toolkit.display_text("Hello, deterministic world");
+        toolkit.display_text("hello", "Hello, deterministic world");
 
         let doc = toolkit.doc.expect("display_text should call set_document");
         assert!(doc.title.is_empty(), "title should be empty for display_text");
@@ -210,8 +328,40 @@ mod tests {
     }
 
     #[test]
+    fn test_display_text_sets_status() {
+        let mut toolkit = CaptureToolkit::new();
+        toolkit.display_text("hello", "test");
+
+        let doc = toolkit.doc.expect("display_text should call set_document");
+        assert_eq!(doc.status.scheme, "hello");
+        assert_eq!(doc.status.code, 2000);
+        assert_eq!(doc.status.message, "OK");
+    }
+
+    #[test]
+    fn test_protocol_status_display_format() {
+        let status = ProtocolStatus::ok("https");
+        assert_eq!(status.to_string(), "https-2000 OK");
+
+        let status = ProtocolStatus::not_found("https");
+        assert_eq!(status.to_string(), "https-2400 Not Found");
+
+        let status = ProtocolStatus::partial("https", vec!["used fallback".to_string()]);
+        assert_eq!(status.to_string(), "https-2100 Partial");
+    }
+
+    #[test]
+    fn test_protocol_status_serialization() {
+        let status = ProtocolStatus::ok("hello");
+        let json = serde_json::to_string(&status).expect("serialize");
+        let deserialized: ProtocolStatus = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(status, deserialized);
+    }
+
+    #[test]
     fn test_document_serialization_roundtrip() {
         let doc = Document {
+            status: ProtocolStatus::ok("https"),
             title: "Roundtrip Test".to_string(),
             subtitle: Some("With subtitle".to_string()),
             byline: Some(Byline {

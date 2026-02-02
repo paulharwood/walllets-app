@@ -5,6 +5,6 @@ pub(crate) struct HelloProtocol;
 
 impl Protocol for HelloProtocol {
     fn build(&self, toolkit: &mut dyn ViewToolkit) {
-        toolkit.display_text("Hello World");
+        toolkit.display_text("hello", "Hello World");
     }
 }

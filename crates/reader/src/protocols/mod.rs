@@ -11,7 +11,7 @@ pub(crate) async fn resolve(uri: &str) -> anyhow::Result<Box<dyn Protocol>> {
     match scheme {
         "hello" => Ok(Box::new(hello::HelloProtocol)),
         "https" | "http" => {
-            let protocol = web::WebProtocol::fetch(uri).await?;
+            let protocol = web::WebProtocol::fetch(uri).await;
             Ok(Box::new(protocol))
         }
         _ => anyhow::bail!("unsupported protocol scheme: {scheme}://"),
