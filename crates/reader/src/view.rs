@@ -13,7 +13,8 @@ use crate::userland::{
     InputFocus, NavButton, UserlandState, CURSOR_BLINK_INTERVAL, CURSOR_WIDTH,
     DROPUP_CORNER_RADIUS, DROPUP_ITEM_HEIGHT, DROPUP_PADDING, NAV_BUTTON_GAP, NAV_BUTTON_SIZE,
     PROGRESS_BAR_HEIGHT, PROTOCOL_SELECTOR_GAP, PROTOCOL_SELECTOR_PAD_H, REGISTERED_SCHEMES,
-    STATUS_BAR_GUTTER, STATUS_BAR_INSET, STATUS_BAR_PADDING, WALLETS_BUTTON_SIZE,
+    STATUS_BAR_GUTTER, STATUS_BAR_HEIGHT_SINGLE, STATUS_BAR_INSET, STATUS_BAR_PADDING,
+    WALLETS_BUTTON_SIZE,
 };
 
 // ---------------------------------------------------------------------------
@@ -1896,7 +1897,8 @@ impl App {
         let selector_pad = PROTOCOL_SELECTOR_PAD_H * d;
         let selector_pill_w = selector_text_w + selector_pad * 2.0;
         let selector_x = bar_content_left + nav_offset;
-        let selector_pill_h = status_h - status_padding * 2.0;
+        let single_h = STATUS_BAR_HEIGHT_SINGLE * d;
+        let selector_pill_h = single_h - status_padding * 2.0;
         let selector_pill_y = bar_y + status_padding;
 
         cx >= selector_x
@@ -1997,8 +1999,8 @@ impl App {
     /// height, and navigate.
     fn switch_to_protocol(&mut self, scheme: &str) {
         let new_url = self.userland.prepare_switch_protocol(scheme);
-        self.userland.animate_bar_height_if_needed();
-        self.navigate_internal(new_url);
+        self.navigate_internal(new_url); // updates self.userland.uri
+        self.userland.animate_bar_height_if_needed(); // now sees the new scheme
     }
 
     fn navigate(&mut self, url: String) {
@@ -2957,7 +2959,8 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 let bar_y = viewport_h - status_h - gutter;
                 let bar_w = viewport_w - gutter * 2.0;
                 let bar_h = status_h;
-                let bar_radius = bar_h / 2.0; // fully rounded
+                let single_h = STATUS_BAR_HEIGHT_SINGLE * d;
+                let bar_radius = single_h / 2.0; // fixed radius from single-line height
 
                 // 10% opaque foreground as background tint
                 let fg = palette.foreground;
@@ -2976,10 +2979,10 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     corner_radius: bar_radius,
                 });
 
-                // Wallets circle button on the right
+                // Wallets circle button — top-right of the bar
                 let wallets_size = WALLETS_BUTTON_SIZE * d;
                 let wallets_circle_x = bar_x + bar_w - inset - wallets_size;
-                let wallets_circle_y = bar_y + (bar_h - wallets_size) / 2.0;
+                let wallets_circle_y = bar_y + (single_h - wallets_size) / 2.0;
                 underline_rects.push(ColoredRect {
                     x: wallets_circle_x,
                     y: wallets_circle_y,
@@ -3056,7 +3059,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 let selector_gap = PROTOCOL_SELECTOR_GAP * d;
                 let selector_pill_w = selector_text_w + selector_pad * 2.0;
                 let selector_x = bar_content_left + nav_offset;
-                let selector_pill_h = bar_h - status_padding * 2.0;
+                let selector_pill_h = single_h - status_padding * 2.0;
                 let selector_pill_y = bar_y + status_padding;
 
                 // Pill background
@@ -3112,7 +3115,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                             &render.status_url_buffer,
                             self.userland.input.cursor,
                         );
-                        let cursor_h = status_h - status_padding * 2.0;
+                        let cursor_h = single_h - status_padding * 2.0;
                         let cursor_rect_x = url_left + cursor_x_offset;
                         let fg_rgba = [
                             palette.foreground.r() as f32 / 255.0,
@@ -3150,14 +3153,19 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 });
 
                 // Wallets icon centred in the circle (both axes)
-                let wallets_icon_left = wallets_circle_x
-                    + (wallets_size - nav_btn_w) / 2.0;
+                let icon_w = render
+                    .wallets_button_buffer
+                    .layout_runs()
+                    .map(|r| r.line_w)
+                    .fold(0.0f32, f32::max);
                 let icon_h = render
                     .wallets_button_buffer
                     .layout_runs()
                     .last()
                     .map(|r| r.line_top + r.line_height)
                     .unwrap_or(0.0);
+                let wallets_icon_left =
+                    wallets_circle_x + (wallets_size - icon_w) / 2.0;
                 let wallets_icon_top =
                     wallets_circle_y + (wallets_size - icon_h) / 2.0;
                 visible.push(glyphon::TextArea {
@@ -3171,6 +3179,8 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                 });
 
                 // Dropup menu
+                let dropup_buffers: Vec<(glyphon::Buffer, glyphon::Color, f32, f32)>;
+                let dropup_menu_bounds: Option<glyphon::TextBounds>;
                 if self.userland.dropup.open || self.userland.dropup.anim.is_some() {
                     let progress = self.userland.dropup_progress();
                     let item_h = DROPUP_ITEM_HEIGHT * d;
@@ -3183,60 +3193,44 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     let menu_y = bar_y - menu_h - 4.0 * d;
                     let corner_r = DROPUP_CORNER_RADIUS * d;
 
-                    // Menu background
+                    // Menu background — 95% opaque
+                    let menu_bg_rgba = [
+                        fg.r() as f32 / 255.0,
+                        fg.g() as f32 / 255.0,
+                        fg.b() as f32 / 255.0,
+                        0.95,
+                    ];
                     underline_rects.push(ColoredRect {
                         x: menu_x,
                         y: menu_y,
                         width: menu_w,
                         height: menu_h,
-                        color: bar_bg_rgba,
+                        color: menu_bg_rgba,
                         corner_radius: corner_r,
                     });
 
-                    // Items (only render if progress shows them)
+                    // Build item buffers and highlight rects
+                    let mut bufs = Vec::new();
                     if progress > 0.5 {
                         let current_scheme = self.userland.current_scheme();
-                        let menu_bounds = glyphon::TextBounds {
-                            left: 0,
-                            top: menu_y as i32,
-                            right: (menu_x + menu_w) as i32,
-                            bottom: (menu_y + menu_h) as i32,
-                        };
                         for (i, &scheme) in REGISTERED_SCHEMES.iter().enumerate() {
                             let item_y = menu_y + pad + item_h * i as f32;
                             let is_current = scheme == current_scheme;
                             let is_hovered =
                                 self.userland.dropup.hovered_index == Some(i);
 
-                            // Highlight rect for hovered or current item
                             if is_hovered || is_current {
-                                let highlight_alpha = if is_current {
-                                    0.15
-                                } else {
-                                    0.08
-                                };
-                                let focus_rgba = [
-                                    palette.focus.r() as f32 / 255.0,
-                                    palette.focus.g() as f32 / 255.0,
-                                    palette.focus.b() as f32 / 255.0,
-                                    highlight_alpha,
-                                ];
+                                let highlight_rgba = [1.0f32, 1.0, 1.0, if is_current { 0.15 } else { 0.08 }];
                                 underline_rects.push(ColoredRect {
                                     x: menu_x + pad,
                                     y: item_y,
                                     width: menu_w - pad * 2.0,
                                     height: item_h,
-                                    color: focus_rgba,
+                                    color: highlight_rgba,
                                     corner_radius: corner_r * 0.5,
                                 });
                             }
 
-                            // Render scheme name text using a temporary buffer
-                            // positioned within the menu. For now, use the
-                            // protocol_selector_buffer trick: we push a TextArea
-                            // per item. We'll reuse a simple approach — build a
-                            // one-off buffer. Since we only have 4 items this is
-                            // fine.
                             let item_buf = make_text_buffer(
                                 &mut render.font_system,
                                 scheme,
@@ -3245,24 +3239,22 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                                 glyphon::Attrs::new()
                                     .family(glyphon::Family::SansSerif),
                             );
-                            let item_color = if is_current {
-                                palette.focus
-                            } else {
-                                palette.foreground
-                            };
-                            // We cannot push TextArea with a local buffer ref
-                            // because of lifetime issues. Instead, store the
-                            // buffer and push the TextArea below. Use a Vec to
-                            // keep them alive.
-                            // Actually, we can work around this by rendering the
-                            // menu items after the text_renderer.prepare() call.
-                            // For now, skip dynamic text in the dropup and just
-                            // show highlight rects. The text will come from
-                            // item_buffers built on open. TODO: implement dropup
-                            // text buffers properly.
-                            let _ = (item_buf, item_color, menu_bounds);
+                            let item_color = glyphon::Color::rgb(255, 255, 255);
+                            let text_x = menu_x + pad;
+                            let text_y = item_y;
+                            bufs.push((item_buf, item_color, text_x, text_y));
                         }
                     }
+                    dropup_buffers = bufs;
+                    dropup_menu_bounds = Some(glyphon::TextBounds {
+                        left: 0,
+                        top: menu_y as i32,
+                        right: (menu_x + menu_w) as i32,
+                        bottom: (menu_y + menu_h) as i32,
+                    });
+                } else {
+                    dropup_buffers = Vec::new();
+                    dropup_menu_bounds = None;
                 }
 
                 // Animated progress bar while loading
@@ -3367,6 +3359,39 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         viewport_w,
                         viewport_h,
                     );
+
+                    // Second text pass: dropup menu text (must render AFTER rects
+                    // so it appears on top of the opaque menu background).
+                    if let Some(bounds) = dropup_menu_bounds {
+                        let dropup_areas: Vec<glyphon::TextArea> = dropup_buffers
+                            .iter()
+                            .map(|(buf, color, tx, ty)| glyphon::TextArea {
+                                buffer: buf,
+                                left: *tx,
+                                top: *ty,
+                                scale: 1.0,
+                                bounds,
+                                default_color: *color,
+                                custom_glyphs: &[],
+                            })
+                            .collect();
+                        render
+                            .text_renderer
+                            .prepare(
+                                &render.device,
+                                &render.queue,
+                                &mut render.font_system,
+                                &mut render.text_atlas,
+                                &render.viewport,
+                                dropup_areas,
+                                &mut render.swash_cache,
+                            )
+                            .unwrap();
+                        render
+                            .text_renderer
+                            .render(&render.text_atlas, &render.viewport, &mut pass)
+                            .unwrap();
+                    }
                 }
 
                 render.queue.submit(Some(encoder.finish()));
