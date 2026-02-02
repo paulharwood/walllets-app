@@ -1,5 +1,23 @@
 use serde::{Deserialize, Serialize};
 
+// ---------------------------------------------------------------------------
+// View ↔ Protocol interface
+// ---------------------------------------------------------------------------
+
+/// The set of tools a View exposes to a Protocol.
+/// Protocols build view content exclusively through these methods.
+pub trait ViewToolkit {
+    /// Display text content in the view.
+    fn display_text(&mut self, text: &str);
+}
+
+/// A protocol that drives a View through its toolkit.
+/// The protocol receives a toolkit and calls its methods to build content.
+pub trait Protocol {
+    /// Build the view content using the provided toolkit.
+    fn build(&self, toolkit: &mut dyn ViewToolkit);
+}
+
 /// A structured document ready for rendering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {

@@ -1,0 +1,149 @@
+# Wallets Reader — Development Plan
+
+> Version 0.1 — 2 February 2026
+
+## Architecture Layers
+
+The system is built from four architectural layers. Every deliverable belongs to exactly one.
+
+| Layer | Responsibility |
+|-------|---------------|
+| **View** | Rendering surface. Owns the window, GPU pipeline, text layout, accessibility tree, audio output. Exposes tools to protocols. Does not know where content comes from. |
+| **Document** | The interchange format. Structured types (`Block`, `Document`, `Byline`, etc.) and the traits (`ViewToolkit`, `Protocol`) that bind View and Protocol together. |
+| **Userland** | The user's interface to the protocol layer. Status bar, URL entry, feedback to agents, View Source, View Transforms. |
+| **Protocol** | Anything that produces a Document by calling ViewToolkit methods. Can be a script, an AI agent, a blockchain reader. Identified by URI scheme. |
+
+## Protocols
+
+| Protocol | Scheme | Description | Phase |
+|----------|--------|-------------|-------|
+| Hello | `hello://` | Test protocol. Pushes static text to View. | 0 |
+| Web | `https://` | HTTP fetching, DOM extraction, AI-driven ETL to Document. | 0–1 |
+| Wallets | `wallets://` | Internal app surfaces: settings, store, address book, about. | 2–4 |
+| WNS | `wns://` | Wallet Name System. Resolves human names to resources. | 2 |
+| Nano | `xno://` | Nano block-lattice. Accounts, balances, transactions. | 2 |
+| Ethereum | `eth://` | Ethereum blockchain. | Future |
+| Hyper | `hyper://` | P2P content distribution. | Future |
+
+---
+
+## Phase 0 — Foundation: The Wikipedia Reader
+
+Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, and render it beautifully in a GPU-accelerated window with full keyboard navigation and accessibility.
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 0.1 | Cargo workspace and crate structure | — | Done |
+| 0.2 | ViewToolkit + Protocol traits | Document | Done |
+| 0.3 | Structured document model types (`Block`, `Document`, `Byline`, `TocEntry`, `Reference`) | Document | Done |
+| 0.4 | HelloProtocol (`hello://`) | Protocol: Hello | Done |
+| 0.5 | GPU rendering surface (wgpu + winit) | View | Done |
+| 0.6 | Basic text rendering (cosmic-text + glyphon) | View | Done |
+| 0.7 | Document layout engine — map `Block` variants to positioned regions | View | |
+| 0.8 | HTTP fetching (reqwest + rustls) | Protocol: Web | |
+| 0.9 | HTML parsing (html5ever) — DOM tree from raw HTML | Protocol: Web | |
+| 0.10 | Wikipedia extraction — first ETL ruleset for the Web protocol | Protocol: Web | |
+| 0.11 | Protocol router — dispatch by URI scheme | Protocol | |
+| 0.12 | Keyboard navigation — scroll, section jump, focus management | View | |
+| 0.13 | Dark / light / high-contrast colour modes | View | |
+| 0.14 | Font scaling (14px–72px) with proportional layout reflow | View | |
+| 0.15 | AccessKit integration — Block to accessibility role mapping | View | |
+| 0.16 | Status line + URL bar | Userland | |
+
+---
+
+## Phase 1 — Intelligence + General Web
+
+Goal: integrate local AI models for content extraction beyond Wikipedia. Add view modes, transparency tools, search, and history.
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 1.1 | Local AI agent pipeline (candle + GGUF models) | Protocol: Web | |
+| 1.2 | Extractor agent (1–3B model, DOM to structured content) | Protocol: Web | |
+| 1.3 | Structurer agent (rule-based + classifier) | Protocol: Web | |
+| 1.4 | Summarizer agent (7–13B model, Full/Brief/Glance/Data modes) | Protocol: Web | |
+| 1.5 | General web extraction — agent-driven ETL for arbitrary sites | Protocol: Web | |
+| 1.6 | View modes (Full / Brief / Glance / Data) | View | |
+| 1.7 | View Source — show raw DOM the protocol received | Userland | |
+| 1.8 | View Transforms — show agent reasoning and ETL decisions | Userland | |
+| 1.9 | User feedback to protocol — Userland to agent directive loop | Userland | |
+| 1.10 | Learned ETL behaviours — per-source-pattern persistent transforms | Protocol: Web | |
+| 1.11 | Search — Userland directs Web protocol to fetch results | Userland | |
+| 1.12 | History | Protocol: Wallets | |
+| 1.13 | Bookmarks | Protocol: Wallets | |
+
+---
+
+## Phase 2 — Wallet + Address Book + WNS
+
+Goal: ship the wallet daemon, Nano payments, address book with local names, and WNS name resolution. The reader becomes a transactional client.
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 2.1 | Wallet daemon — separate process, Unix socket IPC | Protocol: Nano | |
+| 2.2 | Seed generation + Argon2id encryption + BIP-44 derivation | Protocol: Nano | |
+| 2.3 | Nano send / receive / balance / history | Protocol: Nano | |
+| 2.4 | `xno://` account view — render account as Document | Protocol: Nano | |
+| 2.5 | Site attachments — per-site sub-accounts, auto-pay limits | Protocol: Nano | |
+| 2.6 | Payment types in document model (`PaymentRequirement`, `WebAction`) | Document | |
+| 2.7 | Payment UI — confirm/reject from Userland | Userland | |
+| 2.8 | Transaction history view | Protocol: Nano | |
+| 2.9 | Address book + local names | Protocol: Wallets | |
+| 2.10 | `wallets://contacts` view | Protocol: Wallets | |
+| 2.11 | WNS name resolution | Protocol: WNS | |
+| 2.12 | `wns://` resource lookup and display | Protocol: WNS | |
+
+---
+
+## Phase 3 — Audio
+
+Goal: hi-fi audio playback integrated into the reading experience. FLAC, ALAC, DSD. Pay-per-track via Nano.
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 3.1 | Audio engine (symphonia + cpal) — decode and bit-perfect output | View | |
+| 3.2 | Audio content types in document model (`AudioTrack`, `AudioFormat`) | Document | |
+| 3.3 | Playback controls in Userland — play, pause, skip | Userland | |
+| 3.4 | Audio payment integration — pay-per-track via site attachment | Protocol: Nano | |
+| 3.5 | DSD support via DoP | View | |
+| 3.6 | Bit-perfect output verification | View | |
+
+---
+
+## Phase 4 — UX Store
+
+Goal: purchasable typographic systems. UX Packs contain fonts, rules, palettes, spacing. Sold for Nano, 100% to creators.
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 4.1 | UX Pack format specification and loader | View | |
+| 4.2 | Default "Standard" pack (Literata + Inter + Commit Mono) | View | |
+| 4.3 | UX Store marketplace at `wallets://store` | Protocol: Wallets | |
+| 4.4 | Pack purchase flow (browse, pay, install) | Protocol: Nano + Userland | |
+| 4.5 | Settings view at `wallets://settings` | Protocol: Wallets | |
+| 4.6 | In-house premium packs | View | |
+| 4.7 | Accessibility-focused pack | View | |
+
+---
+
+## Phase 5 — Polish + Multi-platform + Security
+
+Goal: production hardening. Cross-platform GPU paths, accessibility audit, wallet security audit, i18n.
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 5.1 | Cross-platform builds (macOS, Linux, Windows) | View | |
+| 5.2 | Accessibility audit — WCAG AAA verification | View | |
+| 5.3 | Security audit — wallet daemon hardening | Protocol: Nano | |
+| 5.4 | i18n + RTL text + bidi layout | View + Document | |
+| 5.5 | Bug bounty programme | — | |
+| 5.6 | Performance profiling and optimisation | View | |
+
+---
+
+## Key
+
+- **Status** is left blank until work begins. Use: `Done`, `In Progress`, or blank.
+- **ID** format: `Phase.Item` — stable references for commits, PRs, and discussion.
+- Each deliverable maps to exactly one **Layer** (except cross-cutting items tagged with both).
+- Protocol deliverables are tagged with their specific protocol name and scheme.

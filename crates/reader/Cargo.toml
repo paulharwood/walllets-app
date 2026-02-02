@@ -8,10 +8,11 @@ wallets-core = { path = "../wallets-core" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 html5ever = "0.29"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-wgpu = "24"
+wgpu = "23"
 winit = "0.30"
 cosmic-text = "0.12"
 glyphon = "0.7"
+pollster = "0.4"
 accesskit = "0.17"
 accesskit_winit = "0.23"
 serde = { version = "1", features = ["derive"] }
