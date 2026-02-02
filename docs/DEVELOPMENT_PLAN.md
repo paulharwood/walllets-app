@@ -47,7 +47,7 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.12 | Keyboard navigation — scroll, section jump, focus management | View | Done |
 | 0.13 | Dark / light / high-contrast colour modes | View | Done |
 | 0.14 | Font scaling (14px–72px) with proportional layout reflow | View | Done |
-| 0.15 | AccessKit integration — Block to accessibility role mapping | View | |
+| 0.15 | AccessKit integration — Block to accessibility role mapping | View | Done |
 | 0.16 | Status line + URL bar | Userland | |
 
 ---
