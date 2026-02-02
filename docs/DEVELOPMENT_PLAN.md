@@ -39,7 +39,7 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.4 | HelloProtocol (`hello://`) | Protocol: Hello | Done |
 | 0.5 | GPU rendering surface (wgpu + winit) | View | Done |
 | 0.6 | Basic text rendering (cosmic-text + glyphon) | View | Done |
-| 0.7 | Document layout engine — map `Block` variants to positioned regions | View | |
+| 0.7 | Document layout engine — map `Block` variants to positioned regions | View | Done |
 | 0.8 | HTTP fetching (reqwest + rustls) | Protocol: Web | Done |
 | 0.9 | HTML parsing (html5ever) — DOM tree from raw HTML | Protocol: Web | Done |
 | 0.10 | Wikipedia extraction — first ETL ruleset for the Web protocol | Protocol: Web | Done |
