@@ -239,7 +239,12 @@ fn extract_content(
                 blocks.push(Block::ThematicBreak);
             }
 
-            _ => {}
+            // Structural containers — descend into children to find content
+            // elements at any depth. This avoids brittleness when sites wrap
+            // content in <section>, <article>, <main>, or nested <div>s.
+            _ => {
+                extract_content(el, base_url, blocks, toc, _references);
+            }
         }
     }
 }
