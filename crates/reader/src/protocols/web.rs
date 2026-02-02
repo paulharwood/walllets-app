@@ -13,7 +13,7 @@ impl WebProtocol {
     /// Fetch a URL and extract its content into a Document.
     pub(crate) async fn fetch(url: &str) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
-            .user_agent("WalletsReader/0.1 (https://github.com/paulharwood/wallets-app)")
+            .user_agent("Mozilla/5.0 (compatible; WalletsReader/0.1; +https://github.com/paulharwood/wallets-app)")
             .build()?;
 
         let response = client.get(url).send().await?;
@@ -229,9 +229,20 @@ fn extract_content(
                 }
             }
 
-            "figure" | "div" => {
+            "figure" => {
                 if let Some(figure) = try_extract_figure(&el, base) {
                     blocks.push(figure);
+                }
+            }
+
+            "div" => {
+                // Try to extract a figure (e.g. thumbnail wrapper), otherwise
+                // descend into children. Modern Wikipedia wraps headings in
+                // <div class="mw-heading"> which we must recurse through.
+                if let Some(figure) = try_extract_figure(&el, base) {
+                    blocks.push(figure);
+                } else {
+                    extract_content(el, base_url, blocks, toc, _references);
                 }
             }
 
@@ -764,6 +775,129 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Modern Wikipedia wraps headings in <div class="mw-heading"> containers
+    /// and may include structural divs that are not figures. The extractor
+    /// must recurse through these divs to find the actual content elements.
+    const MODERN_WIKI_HTML: &str = r#"<!DOCTYPE html>
+<html>
+<head><title>Rust (programming language) - Wikipedia</title></head>
+<body>
+<h1 id="firstHeading">Rust (programming language)</h1>
+<div class="mw-parser-output">
+  <div class="shortdescription nomobile noexcerpt noprint searchaux" style="display:none">General-purpose programming language</div>
+  <p class="mw-empty-elt"></p>
+  <table class="infobox vevent"><tbody><tr><th>Rust</th></tr></tbody></table>
+  <p><b>Rust</b> is a <a href="/wiki/General-purpose_programming_language">general-purpose</a> <a href="/wiki/Programming_language">programming language</a>.</p>
+  <p>Rust supports multiple <a href="/wiki/Programming_paradigm">programming paradigms</a>.</p>
+  <p>Software developer Graydon Hoare created Rust in 2006.</p>
+  <meta property="mw:PageProp/toc" />
+  <div class="mw-heading mw-heading2"><h2 id="History">History</h2><span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/edit"><span>edit</span></a><span class="mw-editsection-bracket">]</span></span></div>
+  <div class="mw-heading mw-heading3"><h3 id="Early_years">2006–2009: Early years</h3><span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/edit"><span>edit</span></a><span class="mw-editsection-bracket">]</span></span></div>
+  <figure class="mw-default-size mw-halign-right" typeof="mw:File/Thumb"><a href="/wiki/File:MozillaHQ.JPG"><img src="//upload.wikimedia.org/MozillaHQ.JPG" alt="Mozilla HQ" /></a><figcaption>Mozilla headquarters</figcaption></figure>
+  <p>Rust began as a personal project by Mozilla employee Graydon Hoare in 2006.</p>
+  <div class="mw-heading mw-heading3"><h3 id="Mozilla_sponsorship">2009–2012: Mozilla sponsorship</h3><span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/edit"><span>edit</span></a><span class="mw-editsection-bracket">]</span></span></div>
+  <p>Mozilla officially sponsored the Rust project in 2009.</p>
+  <div class="navbox">This should be skipped</div>
+</div>
+</body>
+</html>"#;
+
+    #[test]
+    fn test_modern_wiki_paragraphs() {
+        let doc = extract_wikipedia(MODERN_WIKI_HTML, FIXTURE_URL);
+
+        let paragraphs: Vec<String> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                if let Block::Paragraph(inlines) = b {
+                    Some(plain_text_from_inlines(inlines))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Should extract all 5 content paragraphs
+        assert!(
+            paragraphs.len() >= 5,
+            "should extract at least 5 paragraphs from modern wiki HTML, got {}: {:?}",
+            paragraphs.len(),
+            paragraphs
+        );
+        assert!(
+            paragraphs[0].contains("general-purpose"),
+            "first paragraph should contain 'general-purpose'"
+        );
+        assert!(
+            paragraphs.iter().any(|p| p.contains("Graydon Hoare")),
+            "should have a paragraph mentioning Graydon Hoare"
+        );
+        assert!(
+            paragraphs.iter().any(|p| p.contains("Mozilla officially")),
+            "should have a paragraph about Mozilla sponsorship"
+        );
+    }
+
+    #[test]
+    fn test_modern_wiki_headings_in_divs() {
+        let doc = extract_wikipedia(MODERN_WIKI_HTML, FIXTURE_URL);
+
+        let headings: Vec<(u8, String)> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                if let Block::Heading { level, text, .. } = b {
+                    Some((*level, plain_text_from_inlines(text)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Should extract 3 headings: History (h2), Early years (h3), Mozilla sponsorship (h3)
+        assert_eq!(
+            headings.len(),
+            3,
+            "should extract 3 headings from div-wrapped headings, got {}: {:?}",
+            headings.len(),
+            headings
+        );
+
+        assert_eq!(headings[0].0, 2, "first heading should be h2");
+        assert_eq!(headings[0].1, "History");
+
+        assert_eq!(headings[1].0, 3, "second heading should be h3");
+        assert!(headings[1].1.contains("Early years"));
+
+        assert_eq!(headings[2].0, 3, "third heading should be h3");
+        assert!(headings[2].1.contains("Mozilla sponsorship"));
+    }
+
+    #[test]
+    fn test_modern_wiki_toc() {
+        let doc = extract_wikipedia(MODERN_WIKI_HTML, FIXTURE_URL);
+
+        assert_eq!(
+            doc.toc.len(),
+            3,
+            "TOC should have 3 entries from div-wrapped headings"
+        );
+        assert_eq!(doc.toc[0].text, "History");
+        assert_eq!(doc.toc[0].level, 2);
+    }
+
+    #[test]
+    fn test_modern_wiki_figure() {
+        let doc = extract_wikipedia(MODERN_WIKI_HTML, FIXTURE_URL);
+
+        let has_figure = doc
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Figure { .. }));
+        assert!(has_figure, "should extract the figure from modern wiki HTML");
     }
 
     #[test]
