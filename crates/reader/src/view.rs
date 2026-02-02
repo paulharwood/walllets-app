@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
+use accesskit_winit::Adapter as A11yAdapter;
 use wallets_core::{Block, Document, Inline, ViewToolkit};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
@@ -766,6 +767,189 @@ fn collect_inline_text(inline: &Inline, out: &mut String) {
 }
 
 // ---------------------------------------------------------------------------
+// Accessibility tree (0.15) — Block to accessibility role mapping
+// ---------------------------------------------------------------------------
+
+const A11Y_ROOT: accesskit::NodeId = accesskit::NodeId(0);
+
+/// Build a complete accessibility tree from a Document.
+///
+/// Node ID scheme: root = 0, then blocks assigned sequentially from 1.
+/// Nested structures (list items, blockquote children) get their own IDs.
+fn build_a11y_tree(doc: &Document, focus: accesskit::NodeId) -> accesskit::TreeUpdate {
+    let mut nodes = Vec::new();
+    let mut next_id = 1u64;
+    let mut root_children = Vec::new();
+
+    for block in &doc.blocks {
+        let id = accesskit::NodeId(next_id);
+        next_id += 1;
+        root_children.push(id);
+        a11y_block(block, id, &mut next_id, &mut nodes);
+    }
+
+    let mut root = accesskit::Node::new(accesskit::Role::Document);
+    root.set_label(&*doc.title);
+    root.set_children(root_children);
+    root.add_action(accesskit::Action::ScrollDown);
+    root.add_action(accesskit::Action::ScrollUp);
+    nodes.insert(0, (A11Y_ROOT, root));
+
+    accesskit::TreeUpdate {
+        nodes,
+        tree: Some(accesskit::Tree::new(A11Y_ROOT)),
+        focus,
+    }
+}
+
+/// Map a single Block to one or more accessibility nodes.
+fn a11y_block(
+    block: &Block,
+    id: accesskit::NodeId,
+    next_id: &mut u64,
+    nodes: &mut Vec<(accesskit::NodeId, accesskit::Node)>,
+) {
+    match block {
+        Block::Heading { text, level, .. } => {
+            let mut node = accesskit::Node::new(accesskit::Role::Heading);
+            node.set_label(collect_inlines_text(text));
+            node.set_level(*level as usize);
+            node.add_action(accesskit::Action::Focus);
+            node.add_action(accesskit::Action::ScrollIntoView);
+            nodes.push((id, node));
+        }
+        Block::Paragraph(inlines) => {
+            let mut node = accesskit::Node::new(accesskit::Role::Paragraph);
+            node.set_value(collect_inlines_text(inlines));
+            nodes.push((id, node));
+        }
+        Block::Image { alt, .. } => {
+            let mut node = accesskit::Node::new(accesskit::Role::Image);
+            node.set_label(alt.as_str());
+            nodes.push((id, node));
+        }
+        Block::Figure { alt, caption, .. } => {
+            let mut node = accesskit::Node::new(accesskit::Role::Figure);
+            let label = if caption.is_empty() {
+                alt.clone()
+            } else {
+                collect_inlines_text(caption)
+            };
+            node.set_label(label);
+            nodes.push((id, node));
+        }
+        Block::UnorderedList(items) => {
+            a11y_list(id, items, next_id, nodes);
+        }
+        Block::OrderedList { items, .. } => {
+            a11y_list(id, items, next_id, nodes);
+        }
+        Block::BlockQuote(blocks) => {
+            let mut node = accesskit::Node::new(accesskit::Role::Blockquote);
+            let mut child_ids = Vec::new();
+            for inner in blocks {
+                let child_id = accesskit::NodeId(*next_id);
+                *next_id += 1;
+                child_ids.push(child_id);
+                a11y_block(inner, child_id, next_id, nodes);
+            }
+            node.set_children(child_ids);
+            nodes.push((id, node));
+        }
+        Block::CodeBlock { code, language } => {
+            let mut node = accesskit::Node::new(accesskit::Role::Code);
+            node.set_value(code.as_str());
+            if let Some(lang) = language {
+                node.set_label(format!("Code: {lang}"));
+            }
+            nodes.push((id, node));
+        }
+        Block::Table { caption, .. } => {
+            let mut node = accesskit::Node::new(accesskit::Role::Table);
+            if let Some(cap) = caption {
+                node.set_label(collect_inlines_text(cap));
+            }
+            nodes.push((id, node));
+        }
+        Block::ThematicBreak => {
+            let node = accesskit::Node::new(accesskit::Role::Splitter);
+            nodes.push((id, node));
+        }
+    }
+}
+
+/// Build a List node with ListItem children.
+fn a11y_list(
+    id: accesskit::NodeId,
+    items: &[wallets_core::ListItem],
+    next_id: &mut u64,
+    nodes: &mut Vec<(accesskit::NodeId, accesskit::Node)>,
+) {
+    let mut node = accesskit::Node::new(accesskit::Role::List);
+    let mut child_ids = Vec::new();
+    for item in items {
+        let item_id = accesskit::NodeId(*next_id);
+        *next_id += 1;
+        child_ids.push(item_id);
+        let mut item_node = accesskit::Node::new(accesskit::Role::ListItem);
+        let text: String = item
+            .content
+            .iter()
+            .filter_map(|b| {
+                if let Block::Paragraph(inlines) = b {
+                    Some(collect_inlines_text(inlines))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !text.is_empty() {
+            item_node.set_value(text);
+        }
+        nodes.push((item_id, item_node));
+    }
+    node.set_children(child_ids);
+    nodes.push((id, node));
+}
+
+/// Walk document blocks to find the NodeId for the heading at a given
+/// heading index (0-based among headings). Returns None if out of range.
+fn a11y_heading_node_id(doc: &Document, heading_index: usize) -> Option<accesskit::NodeId> {
+    let mut heading_count = 0usize;
+    let mut next_id = 1u64;
+    for block in &doc.blocks {
+        let id = next_id;
+        next_id += 1;
+        if matches!(block, Block::Heading { .. }) {
+            if heading_count == heading_index {
+                return Some(accesskit::NodeId(id));
+            }
+            heading_count += 1;
+        }
+        // Skip child IDs for nested structures to keep in sync with build_a11y_tree
+        a11y_skip_children(block, &mut next_id);
+    }
+    None
+}
+
+/// Advance next_id past any children of this block (for ID counting).
+fn a11y_skip_children(block: &Block, next_id: &mut u64) {
+    match block {
+        Block::UnorderedList(items) | Block::OrderedList { items, .. } => {
+            *next_id += items.len() as u64;
+        }
+        Block::BlockQuote(blocks) => {
+            for inner in blocks {
+                *next_id += 1;
+                a11y_skip_children(inner, next_id);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GPU + text rendering state
 // ---------------------------------------------------------------------------
 
@@ -790,6 +974,8 @@ struct RenderState {
 pub(crate) struct App {
     content: ViewContent,
     render: Option<RenderState>,
+    a11y_adapter: Option<A11yAdapter>,
+    a11y_proxy: Option<EventLoopProxy<accesskit_winit::Event>>,
     scroll_offset: f32,
     colour_mode: ColourMode,
     modifiers: ModifiersState,
@@ -803,6 +989,8 @@ impl App {
         Self {
             content,
             render: None,
+            a11y_adapter: None,
+            a11y_proxy: None,
             scroll_offset: 0.0,
             colour_mode: ColourMode::Light,
             modifiers: ModifiersState::empty(),
@@ -812,9 +1000,11 @@ impl App {
     }
 
     pub(crate) fn run(self) -> anyhow::Result<()> {
-        let event_loop = EventLoop::new()?;
+        let event_loop =
+            EventLoop::<accesskit_winit::Event>::with_user_event().build()?;
         event_loop.set_control_flow(ControlFlow::Wait);
         let mut app = self;
+        app.a11y_proxy = Some(event_loop.create_proxy());
         event_loop.run_app(&mut app)?;
         Ok(())
     }
@@ -841,24 +1031,62 @@ impl App {
             DocumentLayout::new()
         };
         self.focused_heading = None;
+        self.update_a11y_tree();
+    }
+
+    fn update_a11y_tree(&mut self) {
+        let doc = self.content.document.clone();
+        let focus = self.a11y_focus_id();
+        let Some(adapter) = &mut self.a11y_adapter else {
+            return;
+        };
+        adapter.update_if_active(move || {
+            if let Some(doc) = &doc {
+                build_a11y_tree(doc, focus)
+            } else {
+                // Empty tree with just a root node
+                let root = accesskit::Node::new(accesskit::Role::Document);
+                accesskit::TreeUpdate {
+                    nodes: vec![(A11Y_ROOT, root)],
+                    tree: Some(accesskit::Tree::new(A11Y_ROOT)),
+                    focus: A11Y_ROOT,
+                }
+            }
+        });
+    }
+
+    fn a11y_focus_id(&self) -> accesskit::NodeId {
+        if let (Some(hi), Some(doc)) = (self.focused_heading, &self.content.document) {
+            a11y_heading_node_id(doc, hi).unwrap_or(A11Y_ROOT)
+        } else {
+            A11Y_ROOT
+        }
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<accesskit_winit::Event> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.render.is_some() {
             return;
         }
 
+        // Window must start invisible for AccessKit adapter creation.
         let window = Arc::new(
             event_loop
                 .create_window(
                     Window::default_attributes()
                         .with_title("Wallets Reader")
-                        .with_inner_size(winit::dpi::LogicalSize::new(900.0, 700.0)),
+                        .with_inner_size(winit::dpi::LogicalSize::new(900.0, 700.0))
+                        .with_visible(false),
                 )
                 .expect("failed to create window"),
         );
+
+        // Create AccessKit adapter before showing the window.
+        if let Some(proxy) = self.a11y_proxy.clone() {
+            self.a11y_adapter = Some(A11yAdapter::with_event_loop_proxy(&window, proxy));
+        }
+        window.set_visible(true);
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone()).unwrap();
@@ -919,12 +1147,115 @@ impl ApplicationHandler for App {
         });
     }
 
+    fn user_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        event: accesskit_winit::Event,
+    ) {
+        match event.window_event {
+            accesskit_winit::WindowEvent::InitialTreeRequested => {
+                self.update_a11y_tree();
+            }
+            accesskit_winit::WindowEvent::ActionRequested(req) => {
+                match req.action {
+                    accesskit::Action::Focus => {
+                        // Find which heading this NodeId corresponds to
+                        if let Some(doc) = &self.content.document {
+                            let mut heading_idx = 0usize;
+                            let mut next_id = 1u64;
+                            for block in &doc.blocks {
+                                let bid = next_id;
+                                next_id += 1;
+                                if matches!(block, Block::Heading { .. }) {
+                                    if accesskit::NodeId(bid) == req.target {
+                                        self.focused_heading = Some(heading_idx);
+                                        // Scroll to show the heading
+                                        if let Some(render) = &self.render {
+                                            if let Some(&bi) = render
+                                                .layout
+                                                .heading_indices
+                                                .get(heading_idx)
+                                            {
+                                                if let Some(block) =
+                                                    render.layout.blocks.get(bi)
+                                                {
+                                                    self.scroll_offset =
+                                                        (block.y - MARGIN_TOP).max(0.0);
+                                                }
+                                            }
+                                        }
+                                        self.clamp_scroll();
+                                        self.update_a11y_tree();
+                                        if let Some(r) = &self.render {
+                                            r.window.request_redraw();
+                                        }
+                                        return;
+                                    }
+                                    heading_idx += 1;
+                                }
+                                a11y_skip_children(block, &mut next_id);
+                            }
+                        }
+                    }
+                    accesskit::Action::ScrollIntoView => {
+                        // Same as Focus for headings
+                        if let Some(doc) = &self.content.document {
+                            let mut next_id = 1u64;
+                            for (i, block) in doc.blocks.iter().enumerate() {
+                                let bid = next_id;
+                                next_id += 1;
+                                if accesskit::NodeId(bid) == req.target {
+                                    if let Some(render) = &self.render {
+                                        if let Some(lb) = render.layout.blocks.get(i)
+                                        {
+                                            self.scroll_offset =
+                                                (lb.y - MARGIN_TOP).max(0.0);
+                                            self.clamp_scroll();
+                                        }
+                                    }
+                                    if let Some(r) = &self.render {
+                                        r.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                a11y_skip_children(block, &mut next_id);
+                            }
+                        }
+                    }
+                    accesskit::Action::ScrollDown => {
+                        self.scroll_offset += SCROLL_STEP;
+                        self.clamp_scroll();
+                        if let Some(r) = &self.render {
+                            r.window.request_redraw();
+                        }
+                    }
+                    accesskit::Action::ScrollUp => {
+                        self.scroll_offset -= SCROLL_STEP;
+                        self.clamp_scroll();
+                        if let Some(r) = &self.render {
+                            r.window.request_redraw();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+        }
+    }
+
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // Forward window events to AccessKit adapter before handling.
+        if let Some(adapter) = &mut self.a11y_adapter {
+            if let Some(render) = &self.render {
+                adapter.process_event(&render.window, &event);
+            }
+        }
+
         let Some(render) = &mut self.render else {
             return;
         };
@@ -1094,6 +1425,7 @@ impl ApplicationHandler for App {
                         _ => return,
                     }
                     self.clamp_scroll();
+                    self.update_a11y_tree();
                     if let Some(r) = &self.render {
                         r.window.request_redraw();
                     }
@@ -1331,5 +1663,126 @@ mod tests {
         let m = scaled(18.0, 26.0, 1.0);
         assert_eq!(m.font_size, 18.0);
         assert_eq!(m.line_height, 26.0);
+    }
+
+    // Accessibility tree tests (0.15)
+
+    fn sample_doc() -> wallets_core::Document {
+        wallets_core::Document {
+            title: "Test Document".to_string(),
+            subtitle: None,
+            byline: None,
+            toc: Vec::new(),
+            blocks: vec![
+                Block::Heading {
+                    level: 1,
+                    text: vec![Inline::Text("Introduction".to_string())],
+                    anchor: "introduction".to_string(),
+                },
+                Block::Paragraph(vec![Inline::Text("Hello world.".to_string())]),
+                Block::Heading {
+                    level: 2,
+                    text: vec![Inline::Text("Details".to_string())],
+                    anchor: "details".to_string(),
+                },
+                Block::UnorderedList(vec![wallets_core::ListItem {
+                    content: vec![Block::Paragraph(vec![Inline::Text(
+                        "Item one".to_string(),
+                    )])],
+                }]),
+                Block::CodeBlock {
+                    language: Some("rust".to_string()),
+                    code: "fn main() {}".to_string(),
+                },
+                Block::ThematicBreak,
+            ],
+            references: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_a11y_tree_has_root_document() {
+        let doc = sample_doc();
+        let tree = build_a11y_tree(&doc, A11Y_ROOT);
+        assert!(tree.tree.is_some(), "initial tree must include Tree metadata");
+        assert_eq!(tree.tree.unwrap().root, A11Y_ROOT);
+        // Root node should be Document role
+        let root_node = tree.nodes.iter().find(|(id, _)| *id == A11Y_ROOT);
+        assert!(root_node.is_some(), "root node must be present");
+        assert_eq!(root_node.unwrap().1.role(), accesskit::Role::Document);
+    }
+
+    #[test]
+    fn test_a11y_tree_maps_block_roles() {
+        let doc = sample_doc();
+        let tree = build_a11y_tree(&doc, A11Y_ROOT);
+        // Collect roles (skip root)
+        let roles: Vec<accesskit::Role> = tree
+            .nodes
+            .iter()
+            .filter(|(id, _)| *id != A11Y_ROOT)
+            .map(|(_, n)| n.role())
+            .collect();
+        assert!(roles.contains(&accesskit::Role::Heading));
+        assert!(roles.contains(&accesskit::Role::Paragraph));
+        assert!(roles.contains(&accesskit::Role::List));
+        assert!(roles.contains(&accesskit::Role::ListItem));
+        assert!(roles.contains(&accesskit::Role::Code));
+        assert!(roles.contains(&accesskit::Role::Splitter));
+    }
+
+    #[test]
+    fn test_a11y_heading_has_level() {
+        let doc = sample_doc();
+        let tree = build_a11y_tree(&doc, A11Y_ROOT);
+        // First heading should have level 1
+        let h1 = tree.nodes.iter().find(|(_, n)| {
+            n.role() == accesskit::Role::Heading && n.level() == Some(1)
+        });
+        assert!(h1.is_some(), "should have a level-1 heading");
+        // Second heading should have level 2
+        let h2 = tree.nodes.iter().find(|(_, n)| {
+            n.role() == accesskit::Role::Heading && n.level() == Some(2)
+        });
+        assert!(h2.is_some(), "should have a level-2 heading");
+    }
+
+    #[test]
+    fn test_a11y_heading_has_label() {
+        let doc = sample_doc();
+        let tree = build_a11y_tree(&doc, A11Y_ROOT);
+        let heading = tree.nodes.iter().find(|(_, n)| {
+            n.role() == accesskit::Role::Heading && n.label() == Some("Introduction")
+        });
+        assert!(heading.is_some(), "heading should have label 'Introduction'");
+    }
+
+    #[test]
+    fn test_a11y_heading_node_id_lookup() {
+        let doc = sample_doc();
+        // First heading (index 0) should resolve to NodeId(1)
+        let id = a11y_heading_node_id(&doc, 0);
+        assert_eq!(id, Some(accesskit::NodeId(1)));
+        // Second heading (index 1) should resolve to NodeId(3)
+        let id = a11y_heading_node_id(&doc, 1);
+        assert_eq!(id, Some(accesskit::NodeId(3)));
+        // Out of range
+        let id = a11y_heading_node_id(&doc, 99);
+        assert_eq!(id, None);
+    }
+
+    #[test]
+    fn test_a11y_focus_defaults_to_root() {
+        let doc = sample_doc();
+        let tree = build_a11y_tree(&doc, A11Y_ROOT);
+        assert_eq!(tree.focus, A11Y_ROOT);
+    }
+
+    #[test]
+    fn test_a11y_focus_on_heading() {
+        let doc = sample_doc();
+        let heading_id = a11y_heading_node_id(&doc, 0).unwrap();
+        let tree = build_a11y_tree(&doc, heading_id);
+        assert_eq!(tree.focus, heading_id);
     }
 }
