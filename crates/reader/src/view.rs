@@ -13,7 +13,7 @@ use winit::window::{Window, WindowId};
 // ---------------------------------------------------------------------------
 
 pub(crate) struct ViewContent {
-    document: Option<Document>,
+    pub(crate) document: Option<Document>,
 }
 
 impl ViewContent {

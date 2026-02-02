@@ -54,8 +54,13 @@ fn extract_wikipedia(html: &str, url: &str) -> Document {
     let mut toc = Vec::new();
     let mut references = Vec::new();
 
-    let content_sel = Selector::parse(".mw-parser-output").unwrap();
-    if let Some(content) = doc.select(&content_sel).next() {
+    // Use a specific selector to avoid picking up incidental .mw-parser-output
+    // elements (e.g. inside "good article" star indicators). The main content
+    // lives under #mw-content-text.
+    let content_sel = Selector::parse("#mw-content-text .mw-parser-output").unwrap();
+    let fallback_sel = Selector::parse(".mw-parser-output").unwrap();
+    let content_el = doc.select(&content_sel).next().or_else(|| doc.select(&fallback_sel).next());
+    if let Some(content) = content_el {
         extract_content(content, url, &mut blocks, &mut toc, &mut references);
     }
 
