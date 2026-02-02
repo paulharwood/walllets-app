@@ -62,6 +62,7 @@ impl ColourMode {
                 code: glyphon::Color::rgb(51, 51, 51),
                 subdued: glyphon::Color::rgb(102, 102, 102),
                 separator: glyphon::Color::rgb(153, 153, 153),
+                focus: glyphon::Color::rgb(0, 102, 204),
             },
             Self::Dark => ColourPalette {
                 background: wgpu::Color {
@@ -76,6 +77,7 @@ impl ColourMode {
                 code: glyphon::Color::rgb(204, 204, 204),
                 subdued: glyphon::Color::rgb(153, 153, 153),
                 separator: glyphon::Color::rgb(85, 85, 85),
+                focus: glyphon::Color::rgb(108, 180, 238),
             },
             // WCAG AAA: 7:1 contrast ratio on all text against pure black.
             Self::HighContrast => ColourPalette {
@@ -91,6 +93,7 @@ impl ColourMode {
                 code: glyphon::Color::rgb(255, 255, 255),
                 subdued: glyphon::Color::rgb(255, 255, 255),
                 separator: glyphon::Color::rgb(255, 255, 255),
+                focus: glyphon::Color::rgb(0, 255, 0),
             },
         }
     }
@@ -112,6 +115,8 @@ struct ColourPalette {
     subdued: glyphon::Color,
     /// Rules and separators.
     separator: glyphon::Color,
+    /// Focused element highlight.
+    focus: glyphon::Color,
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +144,8 @@ struct LayoutBlock {
 struct DocumentLayout {
     blocks: Vec<LayoutBlock>,
     total_height: f32,
+    /// Indices into `blocks` for heading LayoutBlocks, in document order.
+    heading_indices: Vec<usize>,
 }
 
 impl DocumentLayout {
@@ -146,6 +153,7 @@ impl DocumentLayout {
         Self {
             blocks: Vec::new(),
             total_height: 0.0,
+            heading_indices: Vec::new(),
         }
     }
 
@@ -298,6 +306,7 @@ impl DocumentLayout {
                         height: h,
                         color: palette.heading,
                     });
+                    self.heading_indices.push(self.blocks.len() - 1);
                     y += h;
                 }
                 y + BLOCK_SPACING
@@ -768,6 +777,8 @@ pub(crate) struct App {
     scroll_offset: f32,
     colour_mode: ColourMode,
     modifiers: ModifiersState,
+    /// Index into `DocumentLayout::heading_indices` for the focused heading.
+    focused_heading: Option<usize>,
 }
 
 impl App {
@@ -778,6 +789,7 @@ impl App {
             scroll_offset: 0.0,
             colour_mode: ColourMode::Light,
             modifiers: ModifiersState::empty(),
+            focused_heading: None,
         }
     }
 
@@ -809,6 +821,7 @@ impl App {
         } else {
             DocumentLayout::new()
         };
+        self.focused_heading = None;
     }
 }
 
@@ -959,6 +972,45 @@ impl ApplicationHandler for App {
                     }
 
                     match key_ev.logical_key {
+                        // Section jump: Tab / Shift-Tab cycles headings
+                        Key::Named(NamedKey::Tab) => {
+                            let count = render.layout.heading_indices.len();
+                            if count > 0 {
+                                let next = if self.modifiers.shift_key() {
+                                    // Previous heading
+                                    match self.focused_heading {
+                                        Some(i) if i > 0 => Some(i - 1),
+                                        Some(_) => Some(count - 1),
+                                        None => Some(count - 1),
+                                    }
+                                } else {
+                                    // Next heading
+                                    match self.focused_heading {
+                                        Some(i) if i + 1 < count => Some(i + 1),
+                                        Some(_) => Some(0),
+                                        None => Some(0),
+                                    }
+                                };
+                                self.focused_heading = next;
+                                // Scroll to show the focused heading
+                                if let Some(hi) = next {
+                                    if let Some(&bi) =
+                                        render.layout.heading_indices.get(hi)
+                                    {
+                                        if let Some(block) =
+                                            render.layout.blocks.get(bi)
+                                        {
+                                            let target = block.y - MARGIN_TOP;
+                                            self.scroll_offset = target.max(0.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Escape clears heading focus
+                        Key::Named(NamedKey::Escape) => {
+                            self.focused_heading = None;
+                        }
                         Key::Named(NamedKey::ArrowUp) => {
                             self.scroll_offset -= SCROLL_STEP;
                         }
@@ -1002,30 +1054,43 @@ impl ApplicationHandler for App {
                     },
                 );
 
+                // Determine which block index is the focused heading (if any)
+                let focused_block_index = self.focused_heading.and_then(|hi| {
+                    render.layout.heading_indices.get(hi).copied()
+                });
+
                 // Collect visible text areas
                 let viewport_h = render.config.height as f32;
                 let visible: Vec<glyphon::TextArea> = render
                     .layout
                     .blocks
                     .iter()
-                    .filter(|b| {
+                    .enumerate()
+                    .filter(|(_, b)| {
                         let top = b.y - self.scroll_offset;
                         let bottom = top + b.height;
                         bottom > 0.0 && top < viewport_h
                     })
-                    .map(|b| glyphon::TextArea {
-                        buffer: &b.buffer,
-                        left: b.x,
-                        top: b.y - self.scroll_offset,
-                        scale: 1.0,
-                        bounds: glyphon::TextBounds {
-                            left: 0,
-                            top: 0,
-                            right: render.config.width as i32,
-                            bottom: render.config.height as i32,
-                        },
-                        default_color: b.color,
-                        custom_glyphs: &[],
+                    .map(|(i, b)| {
+                        let color = if Some(i) == focused_block_index {
+                            palette.focus
+                        } else {
+                            b.color
+                        };
+                        glyphon::TextArea {
+                            buffer: &b.buffer,
+                            left: b.x,
+                            top: b.y - self.scroll_offset,
+                            scale: 1.0,
+                            bounds: glyphon::TextBounds {
+                                left: 0,
+                                top: 0,
+                                right: render.config.width as i32,
+                                bottom: render.config.height as i32,
+                            },
+                            default_color: color,
+                            custom_glyphs: &[],
+                        }
                     })
                     .collect();
 
@@ -1119,5 +1184,62 @@ mod tests {
         assert_eq!(p.background.r, 0.0);
         assert_eq!(p.background.g, 0.0);
         assert_eq!(p.background.b, 0.0);
+    }
+
+    /// Simulate heading focus cycling without needing a GPU.
+    /// Uses the same logic as the Tab handler.
+    fn cycle_focus(current: Option<usize>, count: usize, forward: bool) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        if forward {
+            match current {
+                Some(i) if i + 1 < count => Some(i + 1),
+                Some(_) => Some(0),
+                None => Some(0),
+            }
+        } else {
+            match current {
+                Some(i) if i > 0 => Some(i - 1),
+                Some(_) => Some(count - 1),
+                None => Some(count - 1),
+            }
+        }
+    }
+
+    #[test]
+    fn test_focus_forward_from_none() {
+        assert_eq!(cycle_focus(None, 5, true), Some(0));
+    }
+
+    #[test]
+    fn test_focus_forward_wraps() {
+        assert_eq!(cycle_focus(Some(4), 5, true), Some(0));
+    }
+
+    #[test]
+    fn test_focus_forward_increments() {
+        assert_eq!(cycle_focus(Some(2), 5, true), Some(3));
+    }
+
+    #[test]
+    fn test_focus_backward_from_none() {
+        assert_eq!(cycle_focus(None, 5, false), Some(4));
+    }
+
+    #[test]
+    fn test_focus_backward_wraps() {
+        assert_eq!(cycle_focus(Some(0), 5, false), Some(4));
+    }
+
+    #[test]
+    fn test_focus_backward_decrements() {
+        assert_eq!(cycle_focus(Some(3), 5, false), Some(2));
+    }
+
+    #[test]
+    fn test_focus_empty_headings() {
+        assert_eq!(cycle_focus(None, 0, true), None);
+        assert_eq!(cycle_focus(Some(0), 0, true), None);
     }
 }
