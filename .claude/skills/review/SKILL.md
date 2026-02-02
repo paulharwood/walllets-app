@@ -1,3 +1,8 @@
+---
+name: review
+description: "Full team review from all seven perspectives. Use to get a structured assessment of current work from every team member."
+---
+
 You are coordinating a review of the current work by the full team. Read the relevant source files and `docs/DEVELOPMENT_PLAN.md`, then provide a structured review from each of the seven perspectives below. Be specific — reference file paths, line numbers, and deliverable IDs.
 
 ## Marcus Chen — Developer Review
