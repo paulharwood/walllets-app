@@ -40,10 +40,10 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.5 | GPU rendering surface (wgpu + winit) | View | Done |
 | 0.6 | Basic text rendering (cosmic-text + glyphon) | View | Done |
 | 0.7 | Document layout engine — map `Block` variants to positioned regions | View | |
-| 0.8 | HTTP fetching (reqwest + rustls) | Protocol: Web | |
-| 0.9 | HTML parsing (html5ever) — DOM tree from raw HTML | Protocol: Web | |
-| 0.10 | Wikipedia extraction — first ETL ruleset for the Web protocol | Protocol: Web | |
-| 0.11 | Protocol router — dispatch by URI scheme | Protocol | |
+| 0.8 | HTTP fetching (reqwest + rustls) | Protocol: Web | Done |
+| 0.9 | HTML parsing (html5ever) — DOM tree from raw HTML | Protocol: Web | Done |
+| 0.10 | Wikipedia extraction — first ETL ruleset for the Web protocol | Protocol: Web | Done |
+| 0.11 | Protocol router — dispatch by URI scheme | Protocol | Done |
 | 0.12 | Keyboard navigation — scroll, section jump, focus management | View | |
 | 0.13 | Dark / light / high-contrast colour modes | View | |
 | 0.14 | Font scaling (14px–72px) with proportional layout reflow | View | |
