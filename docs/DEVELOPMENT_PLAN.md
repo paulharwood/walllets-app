@@ -55,6 +55,8 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.20 | Link hit-testing — per-link metadata, bounding rects, cursor hover | View | Done |
 | 0.21 | Clickable links — Wikipedia in-app navigation, external to browser | View + Protocol | Done |
 | 0.22 | DPI bug fix — ScaleFactorChanged defers to Resized for rebuild | View | Done |
+| 0.23 | Phosphor Light icon font, external link icons, macOS titlebar removal + fade, code block separators | View | Done |
+| 0.24 | Split status bar (URL left, info right), loading animation + progress bar, Cmd+L copy URL | Userland + View | Done |
 
 ---
 
