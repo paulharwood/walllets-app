@@ -1,4 +1,6 @@
+pub(crate) mod claude;
 pub(crate) mod hello;
+pub(crate) mod openai;
 pub(crate) mod web;
 
 use wallets_core::Protocol;
@@ -9,11 +11,13 @@ pub(crate) async fn resolve(uri: &str) -> anyhow::Result<Box<dyn Protocol>> {
     let scheme = uri.split("://").next().unwrap_or("");
 
     match scheme {
-        "hello" => Ok(Box::new(hello::HelloProtocol)),
+        "hello" => Ok(Box::new(hello::HelloProtocol::new(uri))),
         "https" | "http" => {
             let protocol = web::WebProtocol::fetch(uri).await;
             Ok(Box::new(protocol))
         }
+        "claude" => Ok(Box::new(claude::ClaudeProtocol::new(uri))),
+        "openai" => Ok(Box::new(openai::OpenaiProtocol::new(uri))),
         _ => anyhow::bail!("unsupported protocol scheme: {scheme}://"),
     }
 }
@@ -40,6 +44,21 @@ mod tests {
         }
     }
 
+    /// Extract the text content from the first paragraph of a document.
+    fn doc_text(doc: &Document) -> String {
+        use wallets_core::{Block, Inline};
+        match doc.blocks.first() {
+            Some(Block::Paragraph(inlines)) => inlines
+                .iter()
+                .map(|i| match i {
+                    Inline::Text(t) => t.as_str(),
+                    _ => "",
+                })
+                .collect(),
+            _ => String::new(),
+        }
+    }
+
     #[tokio::test]
     async fn test_resolve_hello_scheme() {
         let result = resolve("hello://world").await;
@@ -54,6 +73,26 @@ mod tests {
             toolkit.doc.is_some(),
             "HelloProtocol should set a document via display_text"
         );
+    }
+
+    #[tokio::test]
+    async fn test_hello_with_name() {
+        let protocol = resolve("hello://paul").await.unwrap();
+        let mut toolkit = CaptureToolkit::new();
+        protocol.build(&mut toolkit);
+        let doc = toolkit.doc.expect("should produce a document");
+        let text = doc_text(&doc);
+        assert_eq!(text, "Hello Paul!");
+    }
+
+    #[tokio::test]
+    async fn test_hello_empty_path() {
+        let protocol = resolve("hello://").await.unwrap();
+        let mut toolkit = CaptureToolkit::new();
+        protocol.build(&mut toolkit);
+        let doc = toolkit.doc.expect("should produce a document");
+        let text = doc_text(&doc);
+        assert_eq!(text, "Hello World!");
     }
 
     #[tokio::test]
@@ -73,5 +112,33 @@ mod tests {
             err_msg.contains("ftp"),
             "error should mention ftp, got: {err_msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_claude_scheme() {
+        let result = resolve("claude://").await;
+        assert!(result.is_ok(), "claude:// scheme should resolve without error");
+
+        let protocol = result.unwrap();
+        let mut toolkit = CaptureToolkit::new();
+        protocol.build(&mut toolkit);
+
+        let doc = toolkit.doc.expect("ClaudeProtocol should produce a document");
+        let text = doc_text(&doc);
+        assert_eq!(text, "Claude");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_openai_scheme() {
+        let result = resolve("openai://").await;
+        assert!(result.is_ok(), "openai:// scheme should resolve without error");
+
+        let protocol = result.unwrap();
+        let mut toolkit = CaptureToolkit::new();
+        protocol.build(&mut toolkit);
+
+        let doc = toolkit.doc.expect("OpenaiProtocol should produce a document");
+        let text = doc_text(&doc);
+        assert_eq!(text, "OpenAI");
     }
 }

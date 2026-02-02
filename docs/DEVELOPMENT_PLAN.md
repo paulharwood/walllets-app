@@ -77,7 +77,7 @@ Goal: integrate local AI models for content extraction beyond Wikipedia. Add vie
 | 1.9 | User feedback to protocol — Userland to agent directive loop | Userland | |
 | 1.10 | Learned ETL behaviours — per-source-pattern persistent transforms | Protocol: Web | |
 | 1.11 | Search — Userland directs Web protocol to fetch results | Userland | |
-| 1.12 | History | Protocol: Wallets | |
+| 1.12 | History | Protocol: Wallets | Done |
 | 1.13 | Bookmarks | Protocol: Wallets | |
 
 ---

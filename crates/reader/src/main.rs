@@ -1,5 +1,6 @@
 mod icons;
 mod protocols;
+mod userland;
 mod view;
 
 use wallets_core::*;
