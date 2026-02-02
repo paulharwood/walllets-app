@@ -440,3 +440,349 @@ fn is_whitespace_only(inlines: &[Inline]) -> bool {
     let text = plain_text_from_inlines(inlines);
     text.trim().is_empty()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal Wikipedia-like HTML page used as a test fixture.
+    /// Contains all the structural elements we need to exercise: title, headings,
+    /// paragraphs, links, edit sections, lists, and figures.
+    const FIXTURE_HTML: &str = r#"<!DOCTYPE html>
+<html>
+<head><title>Rust (programming language) - Wikipedia</title></head>
+<body>
+<h1 id="firstHeading">Rust (programming language)</h1>
+<div class="mw-parser-output">
+  <p>
+    <b>Rust</b> is a general-purpose programming language emphasizing
+    <a href="/wiki/Memory_safety">memory safety</a>.
+  </p>
+  <p>It was originally designed by <a href="https://example.com/graydon">Graydon Hoare</a>.</p>
+
+  <h2 id="History"><span class="mw-headline" id="History">History</span><span class="mw-editsection">[<a href="/w/edit">edit</a>]</span></h2>
+
+  <p>Development began in 2006.</p>
+
+  <h3 id="Early_years"><span class="mw-headline" id="Early_years">Early years</span><span class="mw-editsection">[<a href="/w/edit">edit</a>]</span></h3>
+
+  <p>The compiler was first written in OCaml.</p>
+
+  <ul>
+    <li>Feature one</li>
+    <li>Feature two</li>
+  </ul>
+
+  <ol start="3">
+    <li>Step three</li>
+    <li>Step four</li>
+  </ol>
+
+  <figure>
+    <img src="/images/rust-logo.png" alt="Rust logo" />
+    <figcaption>The Rust programming language logo</figcaption>
+  </figure>
+
+  <div class="navbox">This should be skipped</div>
+</div>
+</body>
+</html>"#;
+
+    const FIXTURE_URL: &str = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+
+    #[test]
+    fn test_extract_title() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+        assert_eq!(
+            doc.title, "Rust (programming language)",
+            "should extract title from #firstHeading"
+        );
+    }
+
+    #[test]
+    fn test_extract_paragraphs() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+
+        let paragraph_count = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Paragraph(_)))
+            .count();
+
+        // The fixture has 4 paragraphs: intro with bold+link, Graydon sentence,
+        // "Development began in 2006.", "The compiler was first written in OCaml."
+        assert_eq!(
+            paragraph_count, 4,
+            "should extract 4 paragraph blocks from the fixture"
+        );
+
+        // Check the first paragraph contains "Rust" in a Strong inline
+        if let Some(Block::Paragraph(inlines)) = doc.blocks.first() {
+            let has_strong_rust = inlines.iter().any(|i| matches!(i, Inline::Strong(children) if {
+                children.iter().any(|c| matches!(c, Inline::Text(t) if t.contains("Rust")))
+            }));
+            assert!(
+                has_strong_rust,
+                "first paragraph should contain Strong('Rust')"
+            );
+        } else {
+            panic!("first block should be a Paragraph");
+        }
+    }
+
+    #[test]
+    fn test_extract_headings() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+
+        let headings: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Heading {
+                    level,
+                    text,
+                    anchor,
+                } => Some((level, text, anchor)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(headings.len(), 2, "should extract 2 heading blocks (h2 and h3)");
+
+        // First heading: h2 "History"
+        assert_eq!(*headings[0].0, 2, "first heading should be level 2");
+        let h2_text = plain_text_from_inlines(headings[0].1);
+        assert_eq!(h2_text, "History", "first heading text should be 'History'");
+
+        // Second heading: h3 "Early years"
+        assert_eq!(*headings[1].0, 3, "second heading should be level 3");
+        let h3_text = plain_text_from_inlines(headings[1].1);
+        assert_eq!(
+            h3_text, "Early years",
+            "second heading text should be 'Early years'"
+        );
+
+        // Verify TOC entries match
+        assert_eq!(doc.toc.len(), 2, "TOC should have 2 entries");
+        assert_eq!(doc.toc[0].level, 2);
+        assert_eq!(doc.toc[0].text, "History");
+        assert_eq!(doc.toc[1].level, 3);
+        assert_eq!(doc.toc[1].text, "Early years");
+    }
+
+    #[test]
+    fn test_extract_links() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+
+        // Collect all links from all paragraphs
+        let mut links: Vec<(String, String)> = Vec::new();
+        for block in &doc.blocks {
+            if let Block::Paragraph(inlines) = block {
+                collect_links(inlines, &mut links);
+            }
+        }
+
+        // Should have at least 2 links: "memory safety" (relative) and "Graydon Hoare" (absolute)
+        assert!(
+            links.len() >= 2,
+            "should extract at least 2 links, got {}",
+            links.len()
+        );
+
+        // The relative link /wiki/Memory_safety should be resolved to the base URL
+        let memory_safety = links
+            .iter()
+            .find(|(text, _)| text.contains("memory safety"));
+        assert!(
+            memory_safety.is_some(),
+            "should find a 'memory safety' link"
+        );
+        let (_, url) = memory_safety.unwrap();
+        assert_eq!(
+            url, "https://en.wikipedia.org/wiki/Memory_safety",
+            "relative URL should be resolved against the base"
+        );
+
+        // The absolute link should be preserved as-is
+        let graydon = links.iter().find(|(text, _)| text.contains("Graydon"));
+        assert!(graydon.is_some(), "should find a 'Graydon Hoare' link");
+        let (_, url) = graydon.unwrap();
+        assert_eq!(
+            url, "https://example.com/graydon",
+            "absolute URL should be preserved"
+        );
+    }
+
+    /// Helper to collect (text, url) pairs from a tree of inlines.
+    fn collect_links(inlines: &[Inline], out: &mut Vec<(String, String)>) {
+        for inline in inlines {
+            match inline {
+                Inline::Link { content, url } => {
+                    let text = plain_text_from_inlines(content);
+                    out.push((text, url.clone()));
+                    collect_links(content, out);
+                }
+                Inline::Strong(children)
+                | Inline::Emphasis(children)
+                | Inline::Superscript(children)
+                | Inline::Subscript(children) => {
+                    collect_links(children, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn test_skip_edit_sections() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+
+        // The [edit] links inside .mw-editsection should NOT appear in heading text
+        for block in &doc.blocks {
+            if let Block::Heading { text, .. } = block {
+                let heading_text = plain_text_from_inlines(text);
+                assert!(
+                    !heading_text.contains("edit"),
+                    "heading '{}' should not contain edit section text",
+                    heading_text
+                );
+            }
+        }
+
+        // Also verify no link pointing to /w/edit appears anywhere in blocks
+        let mut all_links = Vec::new();
+        for block in &doc.blocks {
+            collect_block_links(block, &mut all_links);
+        }
+        let has_edit_link = all_links.iter().any(|url| url.contains("/w/edit"));
+        assert!(
+            !has_edit_link,
+            "edit section links should be stripped from the document"
+        );
+    }
+
+    /// Helper to collect all link URLs from a block tree.
+    fn collect_block_links(block: &Block, out: &mut Vec<String>) {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { text: inlines, .. } => {
+                collect_inline_urls(inlines, out);
+            }
+            Block::UnorderedList(items) | Block::OrderedList { items, .. } => {
+                for item in items {
+                    for b in &item.content {
+                        collect_block_links(b, out);
+                    }
+                }
+            }
+            Block::BlockQuote(blocks) => {
+                for b in blocks {
+                    collect_block_links(b, out);
+                }
+            }
+            Block::Figure { caption, .. } => {
+                collect_inline_urls(caption, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_inline_urls(inlines: &[Inline], out: &mut Vec<String>) {
+        for inline in inlines {
+            match inline {
+                Inline::Link { content, url } => {
+                    out.push(url.clone());
+                    collect_inline_urls(content, out);
+                }
+                Inline::Strong(c)
+                | Inline::Emphasis(c)
+                | Inline::Superscript(c)
+                | Inline::Subscript(c) => {
+                    collect_inline_urls(c, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_lists() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+
+        // Find the unordered list
+        let ul = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b, Block::UnorderedList(_)));
+        assert!(ul.is_some(), "should extract an unordered list");
+
+        if let Some(Block::UnorderedList(items)) = ul {
+            assert_eq!(items.len(), 2, "unordered list should have 2 items");
+
+            // Check item content
+            let first_text = item_plain_text(&items[0]);
+            assert!(
+                first_text.contains("Feature one"),
+                "first item should contain 'Feature one', got '{first_text}'"
+            );
+            let second_text = item_plain_text(&items[1]);
+            assert!(
+                second_text.contains("Feature two"),
+                "second item should contain 'Feature two', got '{second_text}'"
+            );
+        }
+
+        // Find the ordered list
+        let ol = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b, Block::OrderedList { .. }));
+        assert!(ol.is_some(), "should extract an ordered list");
+
+        if let Some(Block::OrderedList { items, start }) = ol {
+            assert_eq!(*start, 3, "ordered list should start at 3");
+            assert_eq!(items.len(), 2, "ordered list should have 2 items");
+
+            let first_text = item_plain_text(&items[0]);
+            assert!(
+                first_text.contains("Step three"),
+                "first ordered item should contain 'Step three', got '{first_text}'"
+            );
+        }
+    }
+
+    /// Helper to extract plain text from a ListItem.
+    fn item_plain_text(item: &ListItem) -> String {
+        let mut out = String::new();
+        for block in &item.content {
+            if let Block::Paragraph(inlines) = block {
+                out.push_str(&plain_text_from_inlines(inlines));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_extract_figure() {
+        let doc = extract_wikipedia(FIXTURE_HTML, FIXTURE_URL);
+
+        let figure = doc
+            .blocks
+            .iter()
+            .find(|b| matches!(b, Block::Figure { .. }));
+        assert!(figure.is_some(), "should extract a Figure block");
+
+        if let Some(Block::Figure { src, alt, caption }) = figure {
+            assert_eq!(
+                src, "https://en.wikipedia.org/images/rust-logo.png",
+                "figure src should be resolved against base URL"
+            );
+            assert_eq!(alt, "Rust logo", "figure alt text should be 'Rust logo'");
+
+            let caption_text = plain_text_from_inlines(caption);
+            assert!(
+                caption_text.contains("Rust programming language logo"),
+                "caption should contain 'Rust programming language logo', got '{caption_text}'"
+            );
+        }
+    }
+}

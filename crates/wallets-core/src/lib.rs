@@ -38,7 +38,7 @@ pub trait Protocol {
 
 /// A structured document ready for rendering.
 /// See docs/VIEW_SCHEMA.md § Document Envelope.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     /// Document title. Rendered prominently by the View.
     pub title: String,
@@ -55,7 +55,7 @@ pub struct Document {
 }
 
 /// Author / attribution information.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Byline {
     /// Author name(s).
     pub authors: Vec<String>,
@@ -66,7 +66,7 @@ pub struct Byline {
 }
 
 /// A table-of-contents entry derived from a heading.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TocEntry {
     /// Heading level (1–6).
     pub level: u8,
@@ -77,7 +77,7 @@ pub struct TocEntry {
 }
 
 /// A reference (footnote or link) collected from the document.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Reference {
     /// A short label or number (e.g. "1", "[a]").
     pub label: String,
@@ -92,7 +92,7 @@ pub struct Reference {
 // ---------------------------------------------------------------------------
 
 /// A content block within a document.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Block {
     /// A section heading. Generates a TOC entry.
     Heading {
@@ -138,7 +138,7 @@ pub enum Block {
 }
 
 /// A single item in a list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListItem {
     /// The item's content blocks.
     pub content: Vec<Block>,
@@ -149,7 +149,7 @@ pub struct ListItem {
 // ---------------------------------------------------------------------------
 
 /// An inline content element within a block.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Inline {
     /// Plain text with no special semantics.
     Text(String),
@@ -165,4 +165,150 @@ pub enum Inline {
     Superscript(Vec<Inline>),
     /// Subscript text (e.g. chemical formulae).
     Subscript(Vec<Inline>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal ViewToolkit implementation that captures the last document set.
+    struct CaptureToolkit {
+        doc: Option<Document>,
+    }
+
+    impl CaptureToolkit {
+        fn new() -> Self {
+            Self { doc: None }
+        }
+    }
+
+    impl ViewToolkit for CaptureToolkit {
+        fn set_document(&mut self, doc: Document) {
+            self.doc = Some(doc);
+        }
+    }
+
+    #[test]
+    fn test_display_text_creates_single_paragraph_document() {
+        let mut toolkit = CaptureToolkit::new();
+        toolkit.display_text("Hello, deterministic world");
+
+        let doc = toolkit.doc.expect("display_text should call set_document");
+        assert!(doc.title.is_empty(), "title should be empty for display_text");
+        assert_eq!(doc.blocks.len(), 1, "should have exactly one block");
+
+        match &doc.blocks[0] {
+            Block::Paragraph(inlines) => {
+                assert_eq!(inlines.len(), 1, "paragraph should have one inline");
+                match &inlines[0] {
+                    Inline::Text(t) => assert_eq!(t, "Hello, deterministic world"),
+                    other => panic!("expected Inline::Text, got {other:?}"),
+                }
+            }
+            other => panic!("expected Block::Paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_document_serialization_roundtrip() {
+        let doc = Document {
+            title: "Roundtrip Test".to_string(),
+            subtitle: Some("With subtitle".to_string()),
+            byline: Some(Byline {
+                authors: vec!["Alice".to_string(), "Bob".to_string()],
+                source: Some("Test Suite".to_string()),
+                date: Some("2025-01-01".to_string()),
+            }),
+            toc: vec![TocEntry {
+                level: 2,
+                text: "Section One".to_string(),
+                anchor: "section-one".to_string(),
+            }],
+            blocks: vec![
+                Block::Heading {
+                    level: 2,
+                    text: vec![Inline::Text("Section One".to_string())],
+                    anchor: "section-one".to_string(),
+                },
+                Block::Paragraph(vec![
+                    Inline::Text("Some text with ".to_string()),
+                    Inline::Strong(vec![Inline::Text("bold".to_string())]),
+                    Inline::Text(" and ".to_string()),
+                    Inline::Link {
+                        content: vec![Inline::Text("a link".to_string())],
+                        url: "https://example.com".to_string(),
+                    },
+                ]),
+                Block::UnorderedList(vec![
+                    ListItem {
+                        content: vec![Block::Paragraph(vec![Inline::Text(
+                            "Item one".to_string(),
+                        )])],
+                    },
+                    ListItem {
+                        content: vec![Block::Paragraph(vec![Inline::Text(
+                            "Item two".to_string(),
+                        )])],
+                    },
+                ]),
+                Block::CodeBlock {
+                    language: Some("rust".to_string()),
+                    code: "fn main() {}".to_string(),
+                },
+                Block::Image {
+                    src: "https://example.com/img.png".to_string(),
+                    alt: "An image".to_string(),
+                },
+                Block::Figure {
+                    src: "https://example.com/fig.png".to_string(),
+                    alt: "A figure".to_string(),
+                    caption: vec![Inline::Text("Caption text".to_string())],
+                },
+                Block::ThematicBreak,
+            ],
+            references: vec![Reference {
+                label: "1".to_string(),
+                url: "https://example.com/ref".to_string(),
+                title: Some("Reference title".to_string()),
+            }],
+        };
+
+        let json = serde_json::to_string(&doc).expect("serialization should succeed");
+        let deserialized: Document =
+            serde_json::from_str(&json).expect("deserialization should succeed");
+
+        assert_eq!(doc, deserialized, "roundtrip should produce identical document");
+    }
+
+    #[test]
+    fn test_inline_nesting() {
+        // Strong containing Link containing Text
+        let nested = Inline::Strong(vec![Inline::Link {
+            content: vec![Inline::Text("click here".to_string())],
+            url: "https://example.com".to_string(),
+        }]);
+
+        // Verify the outer layer is Strong
+        match &nested {
+            Inline::Strong(children) => {
+                assert_eq!(children.len(), 1, "Strong should contain one child");
+
+                // Verify the middle layer is Link
+                match &children[0] {
+                    Inline::Link { content, url } => {
+                        assert_eq!(url, "https://example.com");
+                        assert_eq!(content.len(), 1, "Link should contain one child");
+
+                        // Verify the inner layer is Text
+                        match &content[0] {
+                            Inline::Text(t) => assert_eq!(t, "click here"),
+                            other => panic!("expected Inline::Text, got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected Inline::Link, got {other:?}"),
+                }
+            }
+            other => panic!("expected Inline::Strong, got {other:?}"),
+        }
+    }
 }
