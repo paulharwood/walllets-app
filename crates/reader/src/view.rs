@@ -133,6 +133,8 @@ const LIST_INDENT: f32 = 24.0;
 const QUOTE_INDENT: f32 = 24.0;
 const SCROLL_STEP: f32 = 40.0;
 const SCROLL_PAGE_FACTOR: f32 = 0.85;
+const STATUS_BAR_HEIGHT: f32 = 36.0;
+const STATUS_BAR_PADDING: f32 = 9.0;
 const SCALE_STEP: f32 = 0.1;
 const SCALE_MIN: f32 = 0.75;
 const SCALE_MAX: f32 = 4.0;
@@ -965,6 +967,7 @@ struct RenderState {
     text_renderer: glyphon::TextRenderer,
     viewport: glyphon::Viewport,
     layout: DocumentLayout,
+    status_buffer: glyphon::Buffer,
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +976,7 @@ struct RenderState {
 
 pub(crate) struct App {
     content: ViewContent,
+    uri: String,
     render: Option<RenderState>,
     a11y_adapter: Option<A11yAdapter>,
     a11y_proxy: Option<EventLoopProxy<accesskit_winit::Event>>,
@@ -985,9 +989,10 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new(content: ViewContent) -> Self {
+    pub(crate) fn new(content: ViewContent, uri: String) -> Self {
         Self {
             content,
+            uri,
             render: None,
             a11y_adapter: None,
             a11y_proxy: None,
@@ -1011,9 +1016,37 @@ impl App {
 
     fn clamp_scroll(&mut self) {
         let Some(render) = &self.render else { return };
-        let viewport_h = render.config.height as f32;
+        let viewport_h = render.config.height as f32 - STATUS_BAR_HEIGHT;
         let max = (render.layout.total_height - viewport_h).max(0.0);
         self.scroll_offset = self.scroll_offset.clamp(0.0, max);
+    }
+
+    fn status_text(&self) -> String {
+        let mode = match self.colour_mode {
+            ColourMode::Light => "Light",
+            ColourMode::Dark => "Dark",
+            ColourMode::HighContrast => "High Contrast",
+        };
+        let scale_pct = (self.font_scale * 100.0).round() as u32;
+        format!("{} \u{00b7} {} \u{00b7} {}%", self.uri, mode, scale_pct)
+    }
+
+    fn rebuild_status_bar(&mut self) {
+        let text = self.status_text();
+        let Some(render) = &mut self.render else { return };
+        let width = render.config.width as f32 - MARGIN_LEFT * 2.0;
+        render.status_buffer.set_text(
+            &mut render.font_system,
+            &text,
+            glyphon::Attrs::new().family(glyphon::Family::SansSerif),
+            glyphon::Shaping::Advanced,
+        );
+        render
+            .status_buffer
+            .set_size(&mut render.font_system, Some(width), None);
+        render
+            .status_buffer
+            .shape_until_scroll(&mut render.font_system, false);
     }
 
     fn rebuild_layout(&mut self) {
@@ -1031,6 +1064,7 @@ impl App {
             DocumentLayout::new()
         };
         self.focused_heading = None;
+        self.rebuild_status_bar();
         self.update_a11y_tree();
     }
 
@@ -1132,6 +1166,17 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             DocumentLayout::new()
         };
 
+        // Status bar
+        let status_text = self.status_text();
+        let status_width = config.width as f32 - MARGIN_LEFT * 2.0;
+        let status_buffer = make_text_buffer(
+            &mut font_system,
+            &status_text,
+            glyphon::Metrics::new(13.0, 18.0),
+            status_width,
+            glyphon::Attrs::new().family(glyphon::Family::SansSerif),
+        );
+
         self.render = Some(RenderState {
             window,
             device,
@@ -1144,6 +1189,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
             text_renderer,
             viewport,
             layout,
+            status_buffer,
         });
     }
 
@@ -1281,6 +1327,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         self.font_scale,
                     );
                 }
+                self.rebuild_status_bar();
                 self.clamp_scroll();
                 if let Some(r) = &self.render {
                     r.window.request_redraw();
@@ -1304,7 +1351,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
 
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 if key_ev.state == ElementState::Pressed {
-                    let viewport_h = render.config.height as f32;
+                    let viewport_h = render.config.height as f32 - STATUS_BAR_HEIGHT;
 
                     // Ctrl / Cmd + character shortcuts
                     if let Key::Character(ref c) = key_ev.logical_key {
@@ -1448,17 +1495,19 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     render.layout.heading_indices.get(hi).copied()
                 });
 
-                // Collect visible text areas
+                // Collect visible text areas — document blocks offset
+                // below status bar.
                 let viewport_h = render.config.height as f32;
-                let visible: Vec<glyphon::TextArea> = render
+                let doc_top = STATUS_BAR_HEIGHT;
+                let mut visible: Vec<glyphon::TextArea> = render
                     .layout
                     .blocks
                     .iter()
                     .enumerate()
                     .filter(|(_, b)| {
-                        let top = b.y - self.scroll_offset;
+                        let top = b.y - self.scroll_offset + doc_top;
                         let bottom = top + b.height;
-                        bottom > 0.0 && top < viewport_h
+                        bottom > doc_top && top < viewport_h
                     })
                     .map(|(i, b)| {
                         let color = if Some(i) == focused_block_index {
@@ -1469,11 +1518,11 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         glyphon::TextArea {
                             buffer: &b.buffer,
                             left: b.x,
-                            top: b.y - self.scroll_offset,
+                            top: b.y - self.scroll_offset + doc_top,
                             scale: 1.0,
                             bounds: glyphon::TextBounds {
                                 left: 0,
-                                top: 0,
+                                top: doc_top as i32,
                                 right: render.config.width as i32,
                                 bottom: render.config.height as i32,
                             },
@@ -1482,6 +1531,22 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                         }
                     })
                     .collect();
+
+                // Status bar — fixed at top, not affected by scroll.
+                visible.push(glyphon::TextArea {
+                    buffer: &render.status_buffer,
+                    left: MARGIN_LEFT,
+                    top: STATUS_BAR_PADDING,
+                    scale: 1.0,
+                    bounds: glyphon::TextBounds {
+                        left: 0,
+                        top: 0,
+                        right: render.config.width as i32,
+                        bottom: STATUS_BAR_HEIGHT as i32,
+                    },
+                    default_color: palette.subdued,
+                    custom_glyphs: &[],
+                });
 
                 render
                     .text_renderer
@@ -1776,6 +1841,33 @@ mod tests {
         let doc = sample_doc();
         let tree = build_a11y_tree(&doc, A11Y_ROOT);
         assert_eq!(tree.focus, A11Y_ROOT);
+    }
+
+    // Status bar tests (0.16)
+
+    #[test]
+    fn test_status_text_format() {
+        let app = App::new(ViewContent::new(), "hello://".to_string());
+        let text = app.status_text();
+        assert!(text.contains("hello://"), "should contain URI");
+        assert!(text.contains("Light"), "should contain colour mode name");
+        assert!(text.contains("100%"), "should contain scale percentage");
+    }
+
+    #[test]
+    fn test_status_text_reflects_mode_change() {
+        let mut app = App::new(ViewContent::new(), "hello://".to_string());
+        app.colour_mode = ColourMode::Dark;
+        let text = app.status_text();
+        assert!(text.contains("Dark"), "should reflect dark mode");
+    }
+
+    #[test]
+    fn test_status_text_reflects_scale_change() {
+        let mut app = App::new(ViewContent::new(), "hello://".to_string());
+        app.font_scale = 1.5;
+        let text = app.status_text();
+        assert!(text.contains("150%"), "should reflect 150% scale");
     }
 
     #[test]

@@ -13,6 +13,6 @@ async fn main() -> anyhow::Result<()> {
     let mut content = view::ViewContent::new();
     protocol.build(&mut content);
 
-    let app = view::App::new(content);
+    let app = view::App::new(content, uri);
     app.run()
 }
