@@ -132,6 +132,10 @@ const LIST_INDENT: f32 = 24.0;
 const QUOTE_INDENT: f32 = 24.0;
 const SCROLL_STEP: f32 = 40.0;
 const SCROLL_PAGE_FACTOR: f32 = 0.85;
+const SCALE_STEP: f32 = 0.1;
+const SCALE_MIN: f32 = 0.75;
+const SCALE_MAX: f32 = 4.0;
+const SCALE_DEFAULT: f32 = 1.0;
 
 struct LayoutBlock {
     buffer: glyphon::Buffer,
@@ -162,6 +166,7 @@ impl DocumentLayout {
         font_system: &mut glyphon::FontSystem,
         viewport_width: f32,
         palette: &ColourPalette,
+        scale: f32,
     ) -> Self {
         let mut layout = Self::new();
         let content_width = viewport_width - MARGIN_LEFT - MARGIN_RIGHT;
@@ -172,7 +177,7 @@ impl DocumentLayout {
             let buf = make_text_buffer(
                 font_system,
                 &document.title,
-                glyphon::Metrics::new(32.0, 40.0),
+                scaled(32.0, 40.0, scale),
                 content_width,
                 glyphon::Attrs::new()
                     .family(glyphon::Family::Serif)
@@ -196,7 +201,7 @@ impl DocumentLayout {
             let buf = make_text_buffer(
                 font_system,
                 subtitle,
-                glyphon::Metrics::new(20.0, 28.0),
+                scaled(20.0, 28.0, scale),
                 content_width,
                 glyphon::Attrs::new()
                     .family(glyphon::Family::Serif)
@@ -237,7 +242,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &text,
-                    glyphon::Metrics::new(14.0, 20.0),
+                    scaled(14.0, 20.0, scale),
                     content_width,
                     glyphon::Attrs::new()
                         .family(glyphon::Family::SansSerif)
@@ -259,13 +264,14 @@ impl DocumentLayout {
 
         // Body blocks
         for block in &document.blocks {
-            y = layout.layout_block(font_system, block, content_width, y, 0.0, palette);
+            y = layout.layout_block(font_system, block, content_width, y, 0.0, palette, scale);
         }
 
         layout.total_height = y + MARGIN_TOP;
         layout
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layout_block(
         &mut self,
         font_system: &mut glyphon::FontSystem,
@@ -274,6 +280,7 @@ impl DocumentLayout {
         mut y: f32,
         left_offset: f32,
         palette: &ColourPalette,
+        scale: f32,
     ) -> f32 {
         let x = MARGIN_LEFT + left_offset;
         let available = (content_width - left_offset).max(100.0);
@@ -282,10 +289,10 @@ impl DocumentLayout {
             Block::Heading { text, level, .. } => {
                 y += HEADING_SPACE_ABOVE;
                 let metrics = match level {
-                    1 => glyphon::Metrics::new(28.0, 36.0),
-                    2 => glyphon::Metrics::new(24.0, 32.0),
-                    3 => glyphon::Metrics::new(21.0, 28.0),
-                    _ => glyphon::Metrics::new(18.0, 26.0),
+                    1 => scaled(28.0, 36.0, scale),
+                    2 => scaled(24.0, 32.0, scale),
+                    3 => scaled(21.0, 28.0, scale),
+                    _ => scaled(18.0, 26.0, scale),
                 };
                 let buf = make_inline_buffer(
                     font_system,
@@ -316,7 +323,7 @@ impl DocumentLayout {
                 let buf = make_inline_buffer(
                     font_system,
                     inlines,
-                    glyphon::Metrics::new(18.0, 26.0),
+                    scaled(18.0, 26.0, scale),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Serif),
                     palette.link,
@@ -341,7 +348,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &placeholder,
-                    glyphon::Metrics::new(14.0, 20.0),
+                    scaled(14.0, 20.0, scale),
                     available,
                     glyphon::Attrs::new()
                         .family(glyphon::Family::SansSerif)
@@ -367,7 +374,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &placeholder,
-                    glyphon::Metrics::new(14.0, 20.0),
+                    scaled(14.0, 20.0, scale),
                     available,
                     glyphon::Attrs::new()
                         .family(glyphon::Family::SansSerif)
@@ -390,7 +397,7 @@ impl DocumentLayout {
                     let buf = make_inline_buffer(
                         font_system,
                         caption,
-                        glyphon::Metrics::new(14.0, 20.0),
+                        scaled(14.0, 20.0, scale),
                         available,
                         glyphon::Attrs::new()
                             .family(glyphon::Family::SansSerif)
@@ -422,6 +429,7 @@ impl DocumentLayout {
                         y,
                         left_offset,
                         palette,
+                        scale,
                     );
                 }
                 y + BLOCK_SPACING * 0.5
@@ -438,6 +446,7 @@ impl DocumentLayout {
                         y,
                         left_offset,
                         palette,
+                        scale,
                     );
                 }
                 y + BLOCK_SPACING * 0.5
@@ -453,6 +462,7 @@ impl DocumentLayout {
                         y,
                         left_offset + QUOTE_INDENT,
                         palette,
+                        scale,
                     );
                 }
                 y
@@ -462,7 +472,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     code,
-                    glyphon::Metrics::new(15.0, 21.0),
+                    scaled(15.0, 21.0, scale),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Monospace),
                 );
@@ -508,7 +518,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &text,
-                    glyphon::Metrics::new(15.0, 21.0),
+                    scaled(15.0, 21.0, scale),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Monospace),
                 );
@@ -531,7 +541,7 @@ impl DocumentLayout {
                 let buf = make_text_buffer(
                     font_system,
                     &rule,
-                    glyphon::Metrics::new(14.0, 20.0),
+                    scaled(14.0, 20.0, scale),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Monospace),
                 );
@@ -561,6 +571,7 @@ impl DocumentLayout {
         mut y: f32,
         left_offset: f32,
         palette: &ColourPalette,
+        scale: f32,
     ) -> f32 {
         let item_x = MARGIN_LEFT + left_offset + LIST_INDENT;
         let item_width = (content_width - left_offset - LIST_INDENT).max(100.0);
@@ -575,7 +586,7 @@ impl DocumentLayout {
                     let buf = make_inline_buffer(
                         font_system,
                         &prefixed,
-                        glyphon::Metrics::new(18.0, 26.0),
+                        scaled(18.0, 26.0, scale),
                         item_width,
                         glyphon::Attrs::new().family(glyphon::Family::Serif),
                         palette.link,
@@ -601,6 +612,7 @@ impl DocumentLayout {
                 y,
                 left_offset + LIST_INDENT,
                 palette,
+                scale,
             );
         }
         y
@@ -645,6 +657,10 @@ fn make_inline_buffer(
     }
     buf.shape_until_scroll(font_system, false);
     buf
+}
+
+fn scaled(font_size: f32, line_height: f32, scale: f32) -> glyphon::Metrics {
+    glyphon::Metrics::new(font_size * scale, line_height * scale)
 }
 
 fn buffer_height(buffer: &glyphon::Buffer) -> f32 {
@@ -779,6 +795,7 @@ pub(crate) struct App {
     modifiers: ModifiersState,
     /// Index into `DocumentLayout::heading_indices` for the focused heading.
     focused_heading: Option<usize>,
+    font_scale: f32,
 }
 
 impl App {
@@ -790,6 +807,7 @@ impl App {
             colour_mode: ColourMode::Light,
             modifiers: ModifiersState::empty(),
             focused_heading: None,
+            font_scale: SCALE_DEFAULT,
         }
     }
 
@@ -817,6 +835,7 @@ impl App {
                 &mut render.font_system,
                 render.config.width as f32,
                 &palette,
+                self.font_scale,
             )
         } else {
             DocumentLayout::new()
@@ -880,7 +899,7 @@ impl ApplicationHandler for App {
         // Build document layout
         let palette = self.colour_mode.palette();
         let layout = if let Some(doc) = &self.content.document {
-            DocumentLayout::build(doc, &mut font_system, config.width as f32, &palette)
+            DocumentLayout::build(doc, &mut font_system, config.width as f32, &palette, self.font_scale)
         } else {
             DocumentLayout::new()
         };
@@ -928,6 +947,7 @@ impl ApplicationHandler for App {
                         &mut render.font_system,
                         render.config.width as f32,
                         &palette,
+                        self.font_scale,
                     );
                 }
                 self.clamp_scroll();
@@ -955,19 +975,56 @@ impl ApplicationHandler for App {
                 if key_ev.state == ElementState::Pressed {
                     let viewport_h = render.config.height as f32;
 
-                    // Ctrl+T / Cmd+T — cycle colour mode
+                    // Ctrl / Cmd + character shortcuts
                     if let Key::Character(ref c) = key_ev.logical_key {
-                        if c.as_str() == "t"
-                            && (self.modifiers.super_key()
-                                || self.modifiers.control_key())
-                        {
-                            self.colour_mode = self.colour_mode.next();
-                            self.rebuild_layout();
-                            self.clamp_scroll();
-                            if let Some(r) = &self.render {
-                                r.window.request_redraw();
+                        let has_mod = self.modifiers.super_key()
+                            || self.modifiers.control_key();
+                        if has_mod {
+                            match c.as_str() {
+                                // Ctrl+T / Cmd+T — cycle colour mode
+                                "t" => {
+                                    self.colour_mode = self.colour_mode.next();
+                                    self.rebuild_layout();
+                                    self.clamp_scroll();
+                                    if let Some(r) = &self.render {
+                                        r.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                // Ctrl+= / Cmd+= — zoom in
+                                "=" | "+" => {
+                                    self.font_scale = (self.font_scale + SCALE_STEP)
+                                        .min(SCALE_MAX);
+                                    self.rebuild_layout();
+                                    self.clamp_scroll();
+                                    if let Some(r) = &self.render {
+                                        r.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                // Ctrl+- / Cmd+- — zoom out
+                                "-" => {
+                                    self.font_scale = (self.font_scale - SCALE_STEP)
+                                        .max(SCALE_MIN);
+                                    self.rebuild_layout();
+                                    self.clamp_scroll();
+                                    if let Some(r) = &self.render {
+                                        r.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                // Ctrl+0 / Cmd+0 — reset zoom
+                                "0" => {
+                                    self.font_scale = SCALE_DEFAULT;
+                                    self.rebuild_layout();
+                                    self.clamp_scroll();
+                                    if let Some(r) = &self.render {
+                                        r.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                _ => {}
                             }
-                            return;
                         }
                     }
 
@@ -1241,5 +1298,38 @@ mod tests {
     fn test_focus_empty_headings() {
         assert_eq!(cycle_focus(None, 0, true), None);
         assert_eq!(cycle_focus(Some(0), 0, true), None);
+    }
+
+    #[test]
+    fn test_scale_clamps_to_min() {
+        let mut scale = SCALE_MIN;
+        scale = (scale - SCALE_STEP).max(SCALE_MIN);
+        assert_eq!(scale, SCALE_MIN);
+    }
+
+    #[test]
+    fn test_scale_clamps_to_max() {
+        let mut scale = SCALE_MAX;
+        scale = (scale + SCALE_STEP).min(SCALE_MAX);
+        assert_eq!(scale, SCALE_MAX);
+    }
+
+    #[test]
+    fn test_scale_default_is_1() {
+        assert_eq!(SCALE_DEFAULT, 1.0);
+    }
+
+    #[test]
+    fn test_scaled_multiplies_metrics() {
+        let m = scaled(18.0, 26.0, 2.0);
+        assert_eq!(m.font_size, 36.0);
+        assert_eq!(m.line_height, 52.0);
+    }
+
+    #[test]
+    fn test_scaled_identity_at_1() {
+        let m = scaled(18.0, 26.0, 1.0);
+        assert_eq!(m.font_size, 18.0);
+        assert_eq!(m.line_height, 26.0);
     }
 }
