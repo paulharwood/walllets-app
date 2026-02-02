@@ -1,4 +1,5 @@
 use scraper::{ElementRef, Html, Selector};
+use std::time::Duration;
 use wallets_core::{
     Block, Byline, Document, Inline, ListItem, Protocol, Reference, TocEntry, ViewToolkit,
 };
@@ -14,6 +15,7 @@ impl WebProtocol {
     pub(crate) async fn fetch(url: &str) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (compatible; WalletsReader/0.1; +https://github.com/paulharwood/wallets-app)")
+            .timeout(Duration::from_secs(30))
             .build()?;
 
         let response = client.get(url).send().await?;
@@ -62,6 +64,12 @@ fn extract_wikipedia(html: &str, url: &str) -> Document {
     let content_el = doc.select(&content_sel).next().or_else(|| doc.select(&fallback_sel).next());
     if let Some(content) = content_el {
         extract_content(content, url, &mut blocks, &mut toc, &mut references);
+    }
+
+    if blocks.is_empty() {
+        blocks.push(Block::Paragraph(vec![Inline::Text(
+            "Content could not be extracted from this page.".to_string(),
+        )]));
     }
 
     Document {
@@ -116,8 +124,22 @@ fn should_skip_element(el: &scraper::node::Element) -> bool {
         "vertical-navbox",
     ];
 
+    // Skip specific Wikipedia chrome IDs. Avoid broad id.starts_with("mw-")
+    // which would accidentally skip content containers like #mw-content-text.
+    let skip_ids = [
+        "toc",
+        "catlinks",
+        "mw-navigation",
+        "mw-panel",
+        "mw-panel-toc",
+        "mw-panel-toc-list",
+        "mw-hidden-catlinks",
+        "mw-normal-catlinks",
+        "mw-content-subtitle",
+        "mw-aria-live-region",
+    ];
     if let Some(id) = el.attr("id") {
-        if id == "toc" || id == "catlinks" || id.starts_with("mw-") {
+        if skip_ids.contains(&id) {
             return true;
         }
     }
@@ -903,6 +925,114 @@ mod tests {
             .iter()
             .any(|b| matches!(b, Block::Figure { .. }));
         assert!(has_figure, "should extract the figure from modern wiki HTML");
+    }
+
+    /// Real Wikipedia pages have multiple .mw-parser-output elements.
+    /// The first is inside a "Good Article" star indicator (empty); the
+    /// real content lives under #mw-content-text. The extractor must
+    /// pick the right one.
+    const MULTI_PARSER_OUTPUT_HTML: &str = r#"<!DOCTYPE html>
+<html>
+<head><title>Rust (programming language) - Wikipedia</title></head>
+<body>
+<h1 id="firstHeading">Rust (programming language)</h1>
+<div id="mw-indicator-good-star" class="mw-indicator">
+  <div class="mw-parser-output"><span></span></div>
+</div>
+<div id="mw-content-text" class="mw-body-content">
+  <div class="mw-content-ltr mw-parser-output" lang="en" dir="ltr">
+    <p><b>Rust</b> is a general-purpose programming language.</p>
+    <p>It emphasizes memory safety.</p>
+  </div>
+</div>
+</body>
+</html>"#;
+
+    #[test]
+    fn test_multiple_mw_parser_output() {
+        let doc = extract_wikipedia(MULTI_PARSER_OUTPUT_HTML, FIXTURE_URL);
+
+        let paragraphs: Vec<String> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| {
+                if let Block::Paragraph(inlines) = b {
+                    Some(plain_text_from_inlines(inlines))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        assert_eq!(
+            paragraphs.len(),
+            2,
+            "should extract 2 paragraphs from the correct .mw-parser-output, got {}: {:?}",
+            paragraphs.len(),
+            paragraphs
+        );
+        assert!(
+            paragraphs[0].contains("general-purpose"),
+            "first paragraph should come from #mw-content-text container"
+        );
+    }
+
+    #[test]
+    fn test_fallback_selector_without_mw_content_text() {
+        // No #mw-content-text wrapper — fallback to bare .mw-parser-output
+        let html = r#"<!DOCTYPE html>
+<html>
+<head><title>Test - Wikipedia</title></head>
+<body>
+<h1 id="firstHeading">Test</h1>
+<div class="mw-parser-output">
+  <p>Fallback content works.</p>
+</div>
+</body>
+</html>"#;
+
+        let doc = extract_wikipedia(html, FIXTURE_URL);
+        let paragraphs: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Paragraph(_)))
+            .collect();
+
+        assert_eq!(
+            paragraphs.len(),
+            1,
+            "fallback selector should find content without #mw-content-text"
+        );
+    }
+
+    #[test]
+    fn test_no_content_container() {
+        let html = r#"<!DOCTYPE html>
+<html>
+<head><title>Empty - Wikipedia</title></head>
+<body>
+<h1 id="firstHeading">Empty Page</h1>
+<div class="some-other-class"><p>Not in parser output.</p></div>
+</body>
+</html>"#;
+
+        let doc = extract_wikipedia(html, FIXTURE_URL);
+
+        // Should not panic, should have 0 content blocks but include
+        // an error message paragraph
+        assert_eq!(doc.title, "Empty Page");
+        assert!(
+            !doc.blocks.is_empty(),
+            "should include an error paragraph when no content is found"
+        );
+        let text = plain_text_from_inlines(match &doc.blocks[0] {
+            Block::Paragraph(inlines) => inlines,
+            other => panic!("expected error Paragraph, got {other:?}"),
+        });
+        assert!(
+            text.contains("could not be extracted"),
+            "error paragraph should explain extraction failure, got: {text:?}"
+        );
     }
 
     #[test]
