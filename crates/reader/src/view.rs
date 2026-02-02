@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use wallets_core::{Block, Document, Inline, ViewToolkit};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 // ---------------------------------------------------------------------------
@@ -18,132 +19,592 @@ impl ViewContent {
     pub(crate) fn new() -> Self {
         Self { document: None }
     }
+}
 
-    /// Extract plain text from the document for rendering.
-    /// TODO(0.7): replace with proper document layout engine.
-    pub(crate) fn plain_text(&self) -> String {
-        let Some(doc) = &self.document else {
-            return String::new();
-        };
-        let mut out = String::new();
-        if !doc.title.is_empty() {
-            out.push_str(&doc.title);
-            out.push_str("\n\n");
-        }
-        if let Some(byline) = &doc.byline {
-            if let Some(source) = &byline.source {
-                out.push_str(source);
-                out.push_str("\n\n");
-            }
-        }
-        for block in &doc.blocks {
-            collect_block_text(block, &mut out, 0);
-        }
-        out
+impl ViewToolkit for ViewContent {
+    fn set_document(&mut self, doc: Document) {
+        self.document = Some(doc);
     }
 }
 
-fn collect_block_text(block: &Block, out: &mut String, depth: usize) {
-    match block {
-        Block::Heading { text, level, .. } => {
-            // Visual heading markers
-            for _ in 0..*level {
-                out.push('#');
-            }
-            out.push(' ');
-            for inline in text {
-                collect_inline_text(inline, out);
-            }
-            out.push_str("\n\n");
-        }
-        Block::Paragraph(inlines) => {
-            for inline in inlines {
-                collect_inline_text(inline, out);
-            }
-            out.push_str("\n\n");
-        }
-        Block::UnorderedList(items) => {
-            for item in items {
-                for _ in 0..depth {
-                    out.push_str("  ");
-                }
-                out.push_str("- ");
-                for block in &item.content {
-                    collect_block_text(block, out, depth + 1);
-                }
-            }
-        }
-        Block::OrderedList { items, start } => {
-            for (i, item) in items.iter().enumerate() {
-                for _ in 0..depth {
-                    out.push_str("  ");
-                }
-                out.push_str(&format!("{}. ", start + i as u32));
-                for block in &item.content {
-                    collect_block_text(block, out, depth + 1);
-                }
-            }
-        }
-        Block::BlockQuote(blocks) => {
-            out.push_str("> ");
-            for block in blocks {
-                collect_block_text(block, out, depth);
-            }
-        }
-        Block::CodeBlock { code, .. } => {
-            out.push_str("```\n");
-            out.push_str(code);
-            out.push_str("\n```\n\n");
-        }
-        Block::Figure { alt, caption, .. } => {
-            out.push_str("[Figure: ");
-            out.push_str(alt);
-            out.push_str("] ");
-            for inline in caption {
-                collect_inline_text(inline, out);
-            }
-            out.push_str("\n\n");
-        }
-        Block::Image { alt, .. } => {
-            out.push_str("[Image: ");
-            out.push_str(alt);
-            out.push_str("]\n\n");
-        }
-        Block::Table { caption, headers, rows } => {
-            if let Some(cap) = caption {
-                for inline in cap {
-                    collect_inline_text(inline, out);
-                }
-                out.push('\n');
-            }
-            if !headers.is_empty() {
-                for (i, header) in headers.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(" | ");
-                    }
-                    for inline in header {
-                        collect_inline_text(inline, out);
-                    }
-                }
-                out.push('\n');
-            }
-            for row in rows {
-                for (i, cell) in row.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(" | ");
-                    }
-                    for inline in cell {
-                        collect_inline_text(inline, out);
-                    }
-                }
-                out.push('\n');
-            }
-            out.push('\n');
-        }
-        Block::ThematicBreak => {
-            out.push_str("---\n\n");
+// ---------------------------------------------------------------------------
+// Document layout engine (0.7)
+// ---------------------------------------------------------------------------
+
+const MARGIN_LEFT: f32 = 50.0;
+const MARGIN_TOP: f32 = 50.0;
+const MARGIN_RIGHT: f32 = 50.0;
+const BLOCK_SPACING: f32 = 16.0;
+const HEADING_SPACE_ABOVE: f32 = 12.0;
+const LIST_INDENT: f32 = 24.0;
+const QUOTE_INDENT: f32 = 24.0;
+const SCROLL_STEP: f32 = 40.0;
+const SCROLL_PAGE_FACTOR: f32 = 0.85;
+
+struct LayoutBlock {
+    buffer: glyphon::Buffer,
+    x: f32,
+    y: f32,
+    height: f32,
+}
+
+struct DocumentLayout {
+    blocks: Vec<LayoutBlock>,
+    total_height: f32,
+}
+
+impl DocumentLayout {
+    fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            total_height: 0.0,
         }
     }
+
+    fn build(
+        document: &Document,
+        font_system: &mut glyphon::FontSystem,
+        viewport_width: f32,
+    ) -> Self {
+        let mut layout = Self::new();
+        let content_width = viewport_width - MARGIN_LEFT - MARGIN_RIGHT;
+        let mut y = MARGIN_TOP;
+
+        // Title
+        if !document.title.is_empty() {
+            let buf = make_text_buffer(
+                font_system,
+                &document.title,
+                glyphon::Metrics::new(32.0, 40.0),
+                content_width,
+                glyphon::Attrs::new()
+                    .family(glyphon::Family::Serif)
+                    .weight(glyphon::Weight::BOLD),
+            );
+            let h = buffer_height(&buf);
+            if h > 0.0 {
+                layout.blocks.push(LayoutBlock {
+                    buffer: buf,
+                    x: MARGIN_LEFT,
+                    y,
+                    height: h,
+                });
+                y += h + BLOCK_SPACING;
+            }
+        }
+
+        // Subtitle
+        if let Some(subtitle) = &document.subtitle {
+            let buf = make_text_buffer(
+                font_system,
+                subtitle,
+                glyphon::Metrics::new(20.0, 28.0),
+                content_width,
+                glyphon::Attrs::new()
+                    .family(glyphon::Family::Serif)
+                    .style(glyphon::Style::Italic),
+            );
+            let h = buffer_height(&buf);
+            if h > 0.0 {
+                layout.blocks.push(LayoutBlock {
+                    buffer: buf,
+                    x: MARGIN_LEFT,
+                    y,
+                    height: h,
+                });
+                y += h + BLOCK_SPACING;
+            }
+        }
+
+        // Byline
+        if let Some(byline) = &document.byline {
+            let mut text = String::new();
+            if !byline.authors.is_empty() {
+                text.push_str(&byline.authors.join(", "));
+            }
+            if let Some(source) = &byline.source {
+                if !text.is_empty() {
+                    text.push_str(" — ");
+                }
+                text.push_str(source);
+            }
+            if let Some(date) = &byline.date {
+                if !text.is_empty() {
+                    text.push_str(" · ");
+                }
+                text.push_str(date);
+            }
+            if !text.is_empty() {
+                let buf = make_text_buffer(
+                    font_system,
+                    &text,
+                    glyphon::Metrics::new(14.0, 20.0),
+                    content_width,
+                    glyphon::Attrs::new()
+                        .family(glyphon::Family::SansSerif)
+                        .style(glyphon::Style::Italic),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    layout.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x: MARGIN_LEFT,
+                        y,
+                        height: h,
+                    });
+                    y += h + BLOCK_SPACING * 1.5;
+                }
+            }
+        }
+
+        // Body blocks
+        for block in &document.blocks {
+            y = layout.layout_block(font_system, block, content_width, y, 0.0);
+        }
+
+        layout.total_height = y + MARGIN_TOP;
+        layout
+    }
+
+    fn layout_block(
+        &mut self,
+        font_system: &mut glyphon::FontSystem,
+        block: &Block,
+        content_width: f32,
+        mut y: f32,
+        left_offset: f32,
+    ) -> f32 {
+        let x = MARGIN_LEFT + left_offset;
+        let available = (content_width - left_offset).max(100.0);
+
+        match block {
+            Block::Heading { text, level, .. } => {
+                y += HEADING_SPACE_ABOVE;
+                let metrics = match level {
+                    1 => glyphon::Metrics::new(28.0, 36.0),
+                    2 => glyphon::Metrics::new(24.0, 32.0),
+                    3 => glyphon::Metrics::new(21.0, 28.0),
+                    _ => glyphon::Metrics::new(18.0, 26.0),
+                };
+                let buf = make_inline_buffer(
+                    font_system,
+                    text,
+                    metrics,
+                    available,
+                    glyphon::Attrs::new()
+                        .family(glyphon::Family::Serif)
+                        .weight(glyphon::Weight::BOLD),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    self.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x,
+                        y,
+                        height: h,
+                    });
+                    y += h;
+                }
+                y + BLOCK_SPACING
+            }
+
+            Block::Paragraph(inlines) => {
+                let buf = make_inline_buffer(
+                    font_system,
+                    inlines,
+                    glyphon::Metrics::new(18.0, 26.0),
+                    available,
+                    glyphon::Attrs::new().family(glyphon::Family::Serif),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    self.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x,
+                        y,
+                        height: h,
+                    });
+                    y += h;
+                }
+                y + BLOCK_SPACING
+            }
+
+            Block::Image { alt, .. } => {
+                // TODO(0.7): render actual images once image loading is implemented
+                let placeholder = format!("[Image: {alt}]");
+                let buf = make_text_buffer(
+                    font_system,
+                    &placeholder,
+                    glyphon::Metrics::new(14.0, 20.0),
+                    available,
+                    glyphon::Attrs::new()
+                        .family(glyphon::Family::SansSerif)
+                        .style(glyphon::Style::Italic),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    self.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x,
+                        y,
+                        height: h,
+                    });
+                    y += h;
+                }
+                y + BLOCK_SPACING
+            }
+
+            Block::Figure { alt, caption, .. } => {
+                // Image placeholder
+                let placeholder = format!("[Figure: {alt}]");
+                let buf = make_text_buffer(
+                    font_system,
+                    &placeholder,
+                    glyphon::Metrics::new(14.0, 20.0),
+                    available,
+                    glyphon::Attrs::new()
+                        .family(glyphon::Family::SansSerif)
+                        .style(glyphon::Style::Italic),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    self.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x,
+                        y,
+                        height: h,
+                    });
+                    y += h + 4.0;
+                }
+
+                // Caption
+                if !caption.is_empty() {
+                    let buf = make_inline_buffer(
+                        font_system,
+                        caption,
+                        glyphon::Metrics::new(14.0, 20.0),
+                        available,
+                        glyphon::Attrs::new()
+                            .family(glyphon::Family::SansSerif)
+                            .style(glyphon::Style::Italic),
+                    );
+                    let h = buffer_height(&buf);
+                    if h > 0.0 {
+                        self.blocks.push(LayoutBlock {
+                            buffer: buf,
+                            x,
+                            y,
+                            height: h,
+                        });
+                        y += h;
+                    }
+                }
+                y + BLOCK_SPACING
+            }
+
+            Block::UnorderedList(items) => {
+                for item in items {
+                    y = self.layout_list_item(
+                        font_system,
+                        item,
+                        "\u{2022} ", // bullet
+                        content_width,
+                        y,
+                        left_offset,
+                    );
+                }
+                y + BLOCK_SPACING * 0.5
+            }
+
+            Block::OrderedList { items, start } => {
+                for (i, item) in items.iter().enumerate() {
+                    let prefix = format!("{}. ", start + i as u32);
+                    y = self.layout_list_item(
+                        font_system,
+                        item,
+                        &prefix,
+                        content_width,
+                        y,
+                        left_offset,
+                    );
+                }
+                y + BLOCK_SPACING * 0.5
+            }
+
+            Block::BlockQuote(blocks) => {
+                // TODO(0.7): render vertical bar indicator on left edge
+                for block in blocks {
+                    y = self.layout_block(
+                        font_system,
+                        block,
+                        content_width,
+                        y,
+                        left_offset + QUOTE_INDENT,
+                    );
+                }
+                y
+            }
+
+            Block::CodeBlock { code, .. } => {
+                let buf = make_text_buffer(
+                    font_system,
+                    code,
+                    glyphon::Metrics::new(15.0, 21.0),
+                    available,
+                    glyphon::Attrs::new().family(glyphon::Family::Monospace),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    self.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x,
+                        y,
+                        height: h,
+                    });
+                    y += h;
+                }
+                y + BLOCK_SPACING
+            }
+
+            Block::Table {
+                caption,
+                headers,
+                rows,
+            } => {
+                // Render as monospace text grid
+                // TODO(0.7): proper column-aligned table layout
+                let mut text = String::new();
+                if let Some(cap) = caption {
+                    text.push_str(&collect_inlines_text(cap));
+                    text.push('\n');
+                }
+                if !headers.is_empty() {
+                    let cells: Vec<String> =
+                        headers.iter().map(|h| collect_inlines_text(h)).collect();
+                    text.push_str(&cells.join(" \u{2502} "));
+                    text.push('\n');
+                    text.push_str(&"\u{2500}".repeat(60));
+                    text.push('\n');
+                }
+                for row in rows {
+                    let cells: Vec<String> =
+                        row.iter().map(|c| collect_inlines_text(c)).collect();
+                    text.push_str(&cells.join(" \u{2502} "));
+                    text.push('\n');
+                }
+                let buf = make_text_buffer(
+                    font_system,
+                    &text,
+                    glyphon::Metrics::new(15.0, 21.0),
+                    available,
+                    glyphon::Attrs::new().family(glyphon::Family::Monospace),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    self.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x,
+                        y,
+                        height: h,
+                    });
+                    y += h;
+                }
+                y + BLOCK_SPACING
+            }
+
+            Block::ThematicBreak => {
+                let rule = "\u{2500}".repeat(40);
+                let buf = make_text_buffer(
+                    font_system,
+                    &rule,
+                    glyphon::Metrics::new(14.0, 20.0),
+                    available,
+                    glyphon::Attrs::new().family(glyphon::Family::Monospace),
+                );
+                let h = buffer_height(&buf);
+                if h > 0.0 {
+                    self.blocks.push(LayoutBlock {
+                        buffer: buf,
+                        x,
+                        y,
+                        height: h,
+                    });
+                    y += h;
+                }
+                y + BLOCK_SPACING
+            }
+        }
+    }
+
+    fn layout_list_item(
+        &mut self,
+        font_system: &mut glyphon::FontSystem,
+        item: &wallets_core::ListItem,
+        prefix: &str,
+        content_width: f32,
+        mut y: f32,
+        left_offset: f32,
+    ) -> f32 {
+        let item_x = MARGIN_LEFT + left_offset + LIST_INDENT;
+        let item_width = (content_width - left_offset - LIST_INDENT).max(100.0);
+
+        let mut first = true;
+        for block in &item.content {
+            if first {
+                first = false;
+                if let Block::Paragraph(inlines) = block {
+                    // Prepend bullet/number to first paragraph
+                    let mut prefixed = vec![Inline::Text(prefix.to_string())];
+                    prefixed.extend(inlines.iter().cloned());
+                    let buf = make_inline_buffer(
+                        font_system,
+                        &prefixed,
+                        glyphon::Metrics::new(18.0, 26.0),
+                        item_width,
+                        glyphon::Attrs::new().family(glyphon::Family::Serif),
+                    );
+                    let h = buffer_height(&buf);
+                    if h > 0.0 {
+                        self.blocks.push(LayoutBlock {
+                            buffer: buf,
+                            x: item_x,
+                            y,
+                            height: h,
+                        });
+                        y += h + 4.0;
+                    }
+                    continue;
+                }
+            }
+            y = self.layout_block(
+                font_system,
+                block,
+                content_width,
+                y,
+                left_offset + LIST_INDENT,
+            );
+        }
+        y
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text buffer construction helpers
+// ---------------------------------------------------------------------------
+
+fn make_text_buffer(
+    font_system: &mut glyphon::FontSystem,
+    text: &str,
+    metrics: glyphon::Metrics,
+    width: f32,
+    attrs: glyphon::Attrs,
+) -> glyphon::Buffer {
+    let mut buf = glyphon::Buffer::new(font_system, metrics);
+    buf.set_size(font_system, Some(width), None);
+    buf.set_text(font_system, text, attrs, glyphon::Shaping::Advanced);
+    buf.shape_until_scroll(font_system, false);
+    buf
+}
+
+fn make_inline_buffer(
+    font_system: &mut glyphon::FontSystem,
+    inlines: &[Inline],
+    metrics: glyphon::Metrics,
+    width: f32,
+    base_attrs: glyphon::Attrs,
+) -> glyphon::Buffer {
+    let spans = inlines_to_rich_spans(inlines, base_attrs);
+    let mut buf = glyphon::Buffer::new(font_system, metrics);
+    buf.set_size(font_system, Some(width), None);
+    if spans.is_empty() {
+        buf.set_text(font_system, "", base_attrs, glyphon::Shaping::Advanced);
+    } else {
+        let refs: Vec<(&str, glyphon::Attrs)> =
+            spans.iter().map(|(s, a)| (s.as_str(), *a)).collect();
+        buf.set_rich_text(font_system, refs, base_attrs, glyphon::Shaping::Advanced);
+    }
+    buf.shape_until_scroll(font_system, false);
+    buf
+}
+
+fn buffer_height(buffer: &glyphon::Buffer) -> f32 {
+    buffer
+        .layout_runs()
+        .last()
+        .map(|run| run.line_top + run.line_height)
+        .unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Inline → rich text spans
+// ---------------------------------------------------------------------------
+
+fn inlines_to_rich_spans<'a>(
+    inlines: &[Inline],
+    base: glyphon::Attrs<'a>,
+) -> Vec<(String, glyphon::Attrs<'a>)> {
+    let mut spans = Vec::new();
+    for inline in inlines {
+        inline_to_span(inline, base, &mut spans);
+    }
+    spans
+}
+
+fn inline_to_span<'a>(
+    inline: &Inline,
+    attrs: glyphon::Attrs<'a>,
+    spans: &mut Vec<(String, glyphon::Attrs<'a>)>,
+) {
+    match inline {
+        Inline::Text(t) => {
+            if !t.is_empty() {
+                spans.push((t.clone(), attrs));
+            }
+        }
+        Inline::Strong(children) => {
+            let bold = attrs.weight(glyphon::Weight::BOLD);
+            for child in children {
+                inline_to_span(child, bold, spans);
+            }
+        }
+        Inline::Emphasis(children) => {
+            let italic = attrs.style(glyphon::Style::Italic);
+            for child in children {
+                inline_to_span(child, italic, spans);
+            }
+        }
+        Inline::Link { content, .. } => {
+            // TODO(0.12): make links interactive and navigable
+            let link = attrs.color(glyphon::Color::rgb(0, 102, 204));
+            for child in content {
+                inline_to_span(child, link, spans);
+            }
+        }
+        Inline::Code(t) => {
+            if !t.is_empty() {
+                let mono = attrs.family(glyphon::Family::Monospace);
+                spans.push((t.clone(), mono));
+            }
+        }
+        Inline::Superscript(children) | Inline::Subscript(children) => {
+            // TODO(0.14): proper super/subscript vertical positioning
+            for child in children {
+                inline_to_span(child, attrs, spans);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline → plain text (for tables, list prefixes, etc.)
+// ---------------------------------------------------------------------------
+
+fn collect_inlines_text(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    for inline in inlines {
+        collect_inline_text(inline, &mut out);
+    }
+    out
 }
 
 fn collect_inline_text(inline: &Inline, out: &mut String) {
@@ -166,12 +627,6 @@ fn collect_inline_text(inline: &Inline, out: &mut String) {
     }
 }
 
-impl ViewToolkit for ViewContent {
-    fn set_document(&mut self, doc: Document) {
-        self.document = Some(doc);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GPU + text rendering state
 // ---------------------------------------------------------------------------
@@ -187,7 +642,7 @@ struct RenderState {
     text_atlas: glyphon::TextAtlas,
     text_renderer: glyphon::TextRenderer,
     viewport: glyphon::Viewport,
-    text_buffer: glyphon::Buffer,
+    layout: DocumentLayout,
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +652,7 @@ struct RenderState {
 pub(crate) struct App {
     content: ViewContent,
     render: Option<RenderState>,
+    scroll_offset: f32,
 }
 
 impl App {
@@ -204,6 +660,7 @@ impl App {
         Self {
             content,
             render: None,
+            scroll_offset: 0.0,
         }
     }
 
@@ -213,6 +670,13 @@ impl App {
         let mut app = self;
         event_loop.run_app(&mut app)?;
         Ok(())
+    }
+
+    fn clamp_scroll(&mut self) {
+        let Some(render) = &self.render else { return };
+        let viewport_h = render.config.height as f32;
+        let max = (render.layout.total_height - viewport_h).max(0.0);
+        self.scroll_offset = self.scroll_offset.clamp(0.0, max);
     }
 }
 
@@ -235,11 +699,12 @@ impl ApplicationHandler for App {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window.clone()).unwrap();
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .expect("failed to find GPU adapter");
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+            .expect("failed to find GPU adapter");
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor::default(),
@@ -267,22 +732,12 @@ impl ApplicationHandler for App {
         );
         let viewport = glyphon::Viewport::new(&device, &cache);
 
-        // Create text buffer with content from the protocol
-        let mut text_buffer =
-            glyphon::Buffer::new(&mut font_system, glyphon::Metrics::new(18.0, 24.0));
-        text_buffer.set_size(
-            &mut font_system,
-            Some(size.width as f32 - 100.0),
-            Some(size.height as f32 - 100.0),
-        );
-        let display_text = self.content.plain_text();
-        text_buffer.set_text(
-            &mut font_system,
-            &display_text,
-            glyphon::Attrs::new().family(glyphon::Family::SansSerif),
-            glyphon::Shaping::Advanced,
-        );
-        text_buffer.shape_until_scroll(&mut font_system, false);
+        // Build document layout
+        let layout = if let Some(doc) = &self.content.document {
+            DocumentLayout::build(doc, &mut font_system, config.width as f32)
+        } else {
+            DocumentLayout::new()
+        };
 
         self.render = Some(RenderState {
             window,
@@ -295,7 +750,7 @@ impl ApplicationHandler for App {
             text_atlas,
             text_renderer,
             viewport,
-            text_buffer,
+            layout,
         });
     }
 
@@ -316,12 +771,67 @@ impl ApplicationHandler for App {
                 render.config.width = new_size.width.max(1);
                 render.config.height = new_size.height.max(1);
                 render.surface.configure(&render.device, &render.config);
-                render.text_buffer.set_size(
-                    &mut render.font_system,
-                    Some(new_size.width as f32 - 100.0),
-                    Some(new_size.height as f32 - 100.0),
-                );
-                render.window.request_redraw();
+                if let Some(doc) = &self.content.document {
+                    render.layout = DocumentLayout::build(
+                        doc,
+                        &mut render.font_system,
+                        render.config.width as f32,
+                    );
+                }
+                self.clamp_scroll();
+                if let Some(r) = &self.render {
+                    r.window.request_redraw();
+                }
+            }
+
+            WindowEvent::MouseWheel { delta, .. } => {
+                match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        self.scroll_offset -= y * SCROLL_STEP;
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        self.scroll_offset -= pos.y as f32;
+                    }
+                }
+                self.clamp_scroll();
+                if let Some(r) = &self.render {
+                    r.window.request_redraw();
+                }
+            }
+
+            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                if key_ev.state == ElementState::Pressed {
+                    let viewport_h = render.config.height as f32;
+                    match key_ev.logical_key {
+                        Key::Named(NamedKey::ArrowUp) => {
+                            self.scroll_offset -= SCROLL_STEP;
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            self.scroll_offset += SCROLL_STEP;
+                        }
+                        Key::Named(NamedKey::PageUp) => {
+                            self.scroll_offset -= viewport_h * SCROLL_PAGE_FACTOR;
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            self.scroll_offset += viewport_h * SCROLL_PAGE_FACTOR;
+                        }
+                        Key::Named(NamedKey::Home) => {
+                            self.scroll_offset = 0.0;
+                        }
+                        Key::Named(NamedKey::End) => {
+                            let max = (render.layout.total_height - viewport_h).max(0.0);
+                            self.scroll_offset = max;
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            self.scroll_offset += viewport_h * SCROLL_PAGE_FACTOR;
+                        }
+                        _ => return,
+                    }
+                    self.clamp_scroll();
+                    if let Some(r) = &self.render {
+                        r.window.request_redraw();
+                    }
+                }
             }
 
             WindowEvent::RedrawRequested => {
@@ -333,6 +843,33 @@ impl ApplicationHandler for App {
                     },
                 );
 
+                // Collect visible text areas
+                let viewport_h = render.config.height as f32;
+                let visible: Vec<glyphon::TextArea> = render
+                    .layout
+                    .blocks
+                    .iter()
+                    .filter(|b| {
+                        let top = b.y - self.scroll_offset;
+                        let bottom = top + b.height;
+                        bottom > 0.0 && top < viewport_h
+                    })
+                    .map(|b| glyphon::TextArea {
+                        buffer: &b.buffer,
+                        left: b.x,
+                        top: b.y - self.scroll_offset,
+                        scale: 1.0,
+                        bounds: glyphon::TextBounds {
+                            left: 0,
+                            top: 0,
+                            right: render.config.width as i32,
+                            bottom: render.config.height as i32,
+                        },
+                        default_color: glyphon::Color::rgb(0, 0, 0),
+                        custom_glyphs: &[],
+                    })
+                    .collect();
+
                 render
                     .text_renderer
                     .prepare(
@@ -341,20 +878,7 @@ impl ApplicationHandler for App {
                         &mut render.font_system,
                         &mut render.text_atlas,
                         &render.viewport,
-                        [glyphon::TextArea {
-                            buffer: &render.text_buffer,
-                            left: 50.0,
-                            top: 50.0,
-                            scale: 1.0,
-                            bounds: glyphon::TextBounds {
-                                left: 0,
-                                top: 0,
-                                right: render.config.width as i32,
-                                bottom: render.config.height as i32,
-                            },
-                            default_color: glyphon::Color::rgb(0, 0, 0),
-                            custom_glyphs: &[],
-                        }],
+                        visible,
                         &mut render.swash_cache,
                     )
                     .unwrap();
