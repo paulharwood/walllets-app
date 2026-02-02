@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use wallets_core::{Protocol, ViewToolkit};
+use wallets_core::{Block, Document, Inline, Protocol, ViewToolkit};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -11,20 +11,60 @@ use winit::window::{Window, WindowId};
 // ---------------------------------------------------------------------------
 
 struct ViewContent {
-    text: String,
+    document: Option<Document>,
 }
 
 impl ViewContent {
     fn new() -> Self {
-        Self {
-            text: String::new(),
+        Self { document: None }
+    }
+
+    /// Extract plain text from the document for rendering.
+    /// TODO(0.7): replace with proper document layout engine.
+    fn plain_text(&self) -> String {
+        let Some(doc) = &self.document else {
+            return String::new();
+        };
+        let mut out = String::new();
+        if !doc.title.is_empty() {
+            out.push_str(&doc.title);
+            out.push_str("\n\n");
         }
+        for block in &doc.blocks {
+            if let Block::Paragraph(inlines) = block {
+                for inline in inlines {
+                    collect_inline_text(inline, &mut out);
+                }
+                out.push_str("\n\n");
+            }
+        }
+        out
+    }
+}
+
+fn collect_inline_text(inline: &Inline, out: &mut String) {
+    match inline {
+        Inline::Text(t) => out.push_str(t),
+        Inline::Strong(children)
+        | Inline::Emphasis(children)
+        | Inline::Superscript(children)
+        | Inline::Subscript(children) => {
+            for child in children {
+                collect_inline_text(child, out);
+            }
+        }
+        Inline::Link { content, .. } => {
+            for child in content {
+                collect_inline_text(child, out);
+            }
+        }
+        Inline::Code(t) => out.push_str(t),
     }
 }
 
 impl ViewToolkit for ViewContent {
-    fn display_text(&mut self, text: &str) {
-        self.text = text.to_string();
+    fn set_document(&mut self, doc: Document) {
+        self.document = Some(doc);
     }
 }
 
@@ -137,9 +177,10 @@ impl ApplicationHandler for App {
             Some(size.width as f32 - 100.0),
             Some(size.height as f32 - 100.0),
         );
+        let display_text = self.content.plain_text();
         text_buffer.set_text(
             &mut font_system,
-            &self.content.text,
+            &display_text,
             glyphon::Attrs::new().family(glyphon::Family::SansSerif),
             glyphon::Shaping::Advanced,
         );

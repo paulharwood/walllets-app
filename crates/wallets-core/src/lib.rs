@@ -6,9 +6,23 @@ use serde::{Deserialize, Serialize};
 
 /// The set of tools a View exposes to a Protocol.
 /// Protocols build view content exclusively through these methods.
+/// See docs/VIEW_SCHEMA.md for the full specification.
 pub trait ViewToolkit {
-    /// Display text content in the view.
-    fn display_text(&mut self, text: &str);
+    /// Replace the current document with a complete Document.
+    /// This is the primary method — protocols build a Document and hand it to the View.
+    fn set_document(&mut self, doc: Document);
+
+    /// Convenience: display plain text as a single-paragraph document.
+    fn display_text(&mut self, text: &str) {
+        self.set_document(Document {
+            title: String::new(),
+            subtitle: None,
+            byline: None,
+            toc: Vec::new(),
+            blocks: vec![Block::Paragraph(vec![Inline::Text(text.to_string())])],
+            references: Vec::new(),
+        });
+    }
 }
 
 /// A protocol that drives a View through its toolkit.
@@ -18,10 +32,15 @@ pub trait Protocol {
     fn build(&self, toolkit: &mut dyn ViewToolkit);
 }
 
+// ---------------------------------------------------------------------------
+// Document envelope
+// ---------------------------------------------------------------------------
+
 /// A structured document ready for rendering.
+/// See docs/VIEW_SCHEMA.md § Document Envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
-    /// Document title.
+    /// Document title. Rendered prominently by the View.
     pub title: String,
     /// Optional subtitle or deck.
     pub subtitle: Option<String>,
@@ -51,38 +70,10 @@ pub struct Byline {
 pub struct TocEntry {
     /// Heading level (1–6).
     pub level: u8,
-    /// Heading text.
+    /// Heading text (plain text, no inline markup).
     pub text: String,
     /// Anchor id for scroll-to navigation.
     pub anchor: String,
-}
-
-/// A content block within a document.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Block {
-    /// A heading with a level (1–6) and text.
-    Heading { level: u8, text: String, anchor: String },
-    /// A paragraph of text (may contain inline markup).
-    Paragraph(String),
-    /// A block quote.
-    BlockQuote(Vec<Block>),
-    /// An ordered list.
-    OrderedList(Vec<ListItem>),
-    /// An unordered list.
-    UnorderedList(Vec<ListItem>),
-    /// A code block with optional language tag.
-    CodeBlock { language: Option<String>, code: String },
-    /// A thematic break / horizontal rule.
-    ThematicBreak,
-    /// An image with src URL and optional alt text.
-    Image { src: String, alt: Option<String> },
-}
-
-/// A single item in a list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListItem {
-    /// The item's content blocks.
-    pub content: Vec<Block>,
 }
 
 /// A reference (footnote or link) collected from the document.
@@ -94,4 +85,84 @@ pub struct Reference {
     pub url: String,
     /// Optional display title.
     pub title: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Block primitives — see docs/VIEW_SCHEMA.md § Block Primitives
+// ---------------------------------------------------------------------------
+
+/// A content block within a document.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Block {
+    /// A section heading. Generates a TOC entry.
+    Heading {
+        level: u8,
+        text: Vec<Inline>,
+        anchor: String,
+    },
+    /// A block of body text.
+    Paragraph(Vec<Inline>),
+    /// A standalone image without caption.
+    Image {
+        src: String,
+        alt: String,
+    },
+    /// An image with a caption, presented as a self-contained unit.
+    Figure {
+        src: String,
+        alt: String,
+        caption: Vec<Inline>,
+    },
+    /// Structured tabular data. Not a layout mechanism.
+    Table {
+        caption: Option<Vec<Inline>>,
+        headers: Vec<Vec<Inline>>,
+        rows: Vec<Vec<Vec<Inline>>>,
+    },
+    /// A numbered sequence of items.
+    OrderedList {
+        items: Vec<ListItem>,
+        start: u32,
+    },
+    /// A bulleted sequence of items.
+    UnorderedList(Vec<ListItem>),
+    /// A block of preformatted code or data.
+    CodeBlock {
+        language: Option<String>,
+        code: String,
+    },
+    /// A quotation or excerpt. Contains blocks.
+    BlockQuote(Vec<Block>),
+    /// A visual separator between sections.
+    ThematicBreak,
+}
+
+/// A single item in a list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListItem {
+    /// The item's content blocks.
+    pub content: Vec<Block>,
+}
+
+// ---------------------------------------------------------------------------
+// Inline primitives — see docs/VIEW_SCHEMA.md § Inline Primitives
+// ---------------------------------------------------------------------------
+
+/// An inline content element within a block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Inline {
+    /// Plain text with no special semantics.
+    Text(String),
+    /// Semantically strong text (View decides treatment, typically bold).
+    Strong(Vec<Inline>),
+    /// Semantically emphasised text (View decides treatment, typically italic).
+    Emphasis(Vec<Inline>),
+    /// A navigable reference.
+    Link { content: Vec<Inline>, url: String },
+    /// Inline code span (View renders in monospace per UX Pack).
+    Code(String),
+    /// Superscript text (e.g. footnote references).
+    Superscript(Vec<Inline>),
+    /// Subscript text (e.g. chemical formulae).
+    Subscript(Vec<Inline>),
 }
