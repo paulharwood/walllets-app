@@ -51,6 +51,10 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.16 | Status line + URL bar | Userland | Done |
 | 0.17 | Protocol status codes — universal status model for all protocols | Document + Protocol | Done |
 | 0.18 | Move status bar to bottom of viewport | View | Done |
+| 0.19 | ET Book embedded fonts + GPU rectangle renderer (underlines) | View | Done |
+| 0.20 | Link hit-testing — per-link metadata, bounding rects, cursor hover | View | Done |
+| 0.21 | Clickable links — Wikipedia in-app navigation, external to browser | View + Protocol | Done |
+| 0.22 | DPI bug fix — ScaleFactorChanged defers to Resized for rebuild | View | Done |
 
 ---
 
