@@ -4,7 +4,7 @@ use wallets_core::{Block, Document, Inline, ViewToolkit};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 // ---------------------------------------------------------------------------
@@ -28,6 +28,93 @@ impl ViewToolkit for ViewContent {
 }
 
 // ---------------------------------------------------------------------------
+// Colour modes (0.13)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ColourMode {
+    Light,
+    Dark,
+    HighContrast,
+}
+
+impl ColourMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::HighContrast,
+            Self::HighContrast => Self::Light,
+        }
+    }
+
+    fn palette(self) -> ColourPalette {
+        match self {
+            Self::Light => ColourPalette {
+                background: wgpu::Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                foreground: glyphon::Color::rgb(26, 26, 26),
+                heading: glyphon::Color::rgb(0, 0, 0),
+                link: glyphon::Color::rgb(0, 102, 204),
+                code: glyphon::Color::rgb(51, 51, 51),
+                subdued: glyphon::Color::rgb(102, 102, 102),
+                separator: glyphon::Color::rgb(153, 153, 153),
+            },
+            Self::Dark => ColourPalette {
+                background: wgpu::Color {
+                    r: 0.102,
+                    g: 0.102,
+                    b: 0.102,
+                    a: 1.0,
+                },
+                foreground: glyphon::Color::rgb(224, 224, 224),
+                heading: glyphon::Color::rgb(255, 255, 255),
+                link: glyphon::Color::rgb(108, 180, 238),
+                code: glyphon::Color::rgb(204, 204, 204),
+                subdued: glyphon::Color::rgb(153, 153, 153),
+                separator: glyphon::Color::rgb(85, 85, 85),
+            },
+            // WCAG AAA: 7:1 contrast ratio on all text against pure black.
+            Self::HighContrast => ColourPalette {
+                background: wgpu::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                foreground: glyphon::Color::rgb(255, 255, 255),
+                heading: glyphon::Color::rgb(255, 255, 0),
+                link: glyphon::Color::rgb(0, 255, 255),
+                code: glyphon::Color::rgb(255, 255, 255),
+                subdued: glyphon::Color::rgb(255, 255, 255),
+                separator: glyphon::Color::rgb(255, 255, 255),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColourPalette {
+    /// Window clear colour.
+    background: wgpu::Color,
+    /// Default body text colour.
+    foreground: glyphon::Color,
+    /// Heading text colour.
+    heading: glyphon::Color,
+    /// Link text colour (baked into rich text spans).
+    link: glyphon::Color,
+    /// Code and table text colour.
+    code: glyphon::Color,
+    /// Byline, captions, placeholders.
+    subdued: glyphon::Color,
+    /// Rules and separators.
+    separator: glyphon::Color,
+}
+
+// ---------------------------------------------------------------------------
 // Document layout engine (0.7)
 // ---------------------------------------------------------------------------
 
@@ -46,6 +133,7 @@ struct LayoutBlock {
     x: f32,
     y: f32,
     height: f32,
+    color: glyphon::Color,
 }
 
 struct DocumentLayout {
@@ -65,6 +153,7 @@ impl DocumentLayout {
         document: &Document,
         font_system: &mut glyphon::FontSystem,
         viewport_width: f32,
+        palette: &ColourPalette,
     ) -> Self {
         let mut layout = Self::new();
         let content_width = viewport_width - MARGIN_LEFT - MARGIN_RIGHT;
@@ -88,6 +177,7 @@ impl DocumentLayout {
                     x: MARGIN_LEFT,
                     y,
                     height: h,
+                    color: palette.heading,
                 });
                 y += h + BLOCK_SPACING;
             }
@@ -111,6 +201,7 @@ impl DocumentLayout {
                     x: MARGIN_LEFT,
                     y,
                     height: h,
+                    color: palette.subdued,
                 });
                 y += h + BLOCK_SPACING;
             }
@@ -151,6 +242,7 @@ impl DocumentLayout {
                         x: MARGIN_LEFT,
                         y,
                         height: h,
+                        color: palette.subdued,
                     });
                     y += h + BLOCK_SPACING * 1.5;
                 }
@@ -159,7 +251,7 @@ impl DocumentLayout {
 
         // Body blocks
         for block in &document.blocks {
-            y = layout.layout_block(font_system, block, content_width, y, 0.0);
+            y = layout.layout_block(font_system, block, content_width, y, 0.0, palette);
         }
 
         layout.total_height = y + MARGIN_TOP;
@@ -173,6 +265,7 @@ impl DocumentLayout {
         content_width: f32,
         mut y: f32,
         left_offset: f32,
+        palette: &ColourPalette,
     ) -> f32 {
         let x = MARGIN_LEFT + left_offset;
         let available = (content_width - left_offset).max(100.0);
@@ -194,6 +287,7 @@ impl DocumentLayout {
                     glyphon::Attrs::new()
                         .family(glyphon::Family::Serif)
                         .weight(glyphon::Weight::BOLD),
+                    palette.link,
                 );
                 let h = buffer_height(&buf);
                 if h > 0.0 {
@@ -202,6 +296,7 @@ impl DocumentLayout {
                         x,
                         y,
                         height: h,
+                        color: palette.heading,
                     });
                     y += h;
                 }
@@ -215,6 +310,7 @@ impl DocumentLayout {
                     glyphon::Metrics::new(18.0, 26.0),
                     available,
                     glyphon::Attrs::new().family(glyphon::Family::Serif),
+                    palette.link,
                 );
                 let h = buffer_height(&buf);
                 if h > 0.0 {
@@ -223,6 +319,7 @@ impl DocumentLayout {
                         x,
                         y,
                         height: h,
+                        color: palette.foreground,
                     });
                     y += h;
                 }
@@ -248,6 +345,7 @@ impl DocumentLayout {
                         x,
                         y,
                         height: h,
+                        color: palette.subdued,
                     });
                     y += h;
                 }
@@ -273,6 +371,7 @@ impl DocumentLayout {
                         x,
                         y,
                         height: h,
+                        color: palette.subdued,
                     });
                     y += h + 4.0;
                 }
@@ -287,6 +386,7 @@ impl DocumentLayout {
                         glyphon::Attrs::new()
                             .family(glyphon::Family::SansSerif)
                             .style(glyphon::Style::Italic),
+                        palette.link,
                     );
                     let h = buffer_height(&buf);
                     if h > 0.0 {
@@ -295,6 +395,7 @@ impl DocumentLayout {
                             x,
                             y,
                             height: h,
+                            color: palette.subdued,
                         });
                         y += h;
                     }
@@ -307,10 +408,11 @@ impl DocumentLayout {
                     y = self.layout_list_item(
                         font_system,
                         item,
-                        "\u{2022} ", // bullet
+                        "\u{2022} ",
                         content_width,
                         y,
                         left_offset,
+                        palette,
                     );
                 }
                 y + BLOCK_SPACING * 0.5
@@ -326,6 +428,7 @@ impl DocumentLayout {
                         content_width,
                         y,
                         left_offset,
+                        palette,
                     );
                 }
                 y + BLOCK_SPACING * 0.5
@@ -340,6 +443,7 @@ impl DocumentLayout {
                         content_width,
                         y,
                         left_offset + QUOTE_INDENT,
+                        palette,
                     );
                 }
                 y
@@ -360,6 +464,7 @@ impl DocumentLayout {
                         x,
                         y,
                         height: h,
+                        color: palette.code,
                     });
                     y += h;
                 }
@@ -371,7 +476,6 @@ impl DocumentLayout {
                 headers,
                 rows,
             } => {
-                // Render as monospace text grid
                 // TODO(0.7): proper column-aligned table layout
                 let mut text = String::new();
                 if let Some(cap) = caption {
@@ -406,6 +510,7 @@ impl DocumentLayout {
                         x,
                         y,
                         height: h,
+                        color: palette.code,
                     });
                     y += h;
                 }
@@ -428,6 +533,7 @@ impl DocumentLayout {
                         x,
                         y,
                         height: h,
+                        color: palette.separator,
                     });
                     y += h;
                 }
@@ -436,6 +542,7 @@ impl DocumentLayout {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layout_list_item(
         &mut self,
         font_system: &mut glyphon::FontSystem,
@@ -444,6 +551,7 @@ impl DocumentLayout {
         content_width: f32,
         mut y: f32,
         left_offset: f32,
+        palette: &ColourPalette,
     ) -> f32 {
         let item_x = MARGIN_LEFT + left_offset + LIST_INDENT;
         let item_width = (content_width - left_offset - LIST_INDENT).max(100.0);
@@ -453,7 +561,6 @@ impl DocumentLayout {
             if first {
                 first = false;
                 if let Block::Paragraph(inlines) = block {
-                    // Prepend bullet/number to first paragraph
                     let mut prefixed = vec![Inline::Text(prefix.to_string())];
                     prefixed.extend(inlines.iter().cloned());
                     let buf = make_inline_buffer(
@@ -462,6 +569,7 @@ impl DocumentLayout {
                         glyphon::Metrics::new(18.0, 26.0),
                         item_width,
                         glyphon::Attrs::new().family(glyphon::Family::Serif),
+                        palette.link,
                     );
                     let h = buffer_height(&buf);
                     if h > 0.0 {
@@ -470,6 +578,7 @@ impl DocumentLayout {
                             x: item_x,
                             y,
                             height: h,
+                            color: palette.foreground,
                         });
                         y += h + 4.0;
                     }
@@ -482,6 +591,7 @@ impl DocumentLayout {
                 content_width,
                 y,
                 left_offset + LIST_INDENT,
+                palette,
             );
         }
         y
@@ -512,8 +622,9 @@ fn make_inline_buffer(
     metrics: glyphon::Metrics,
     width: f32,
     base_attrs: glyphon::Attrs,
+    link_color: glyphon::Color,
 ) -> glyphon::Buffer {
-    let spans = inlines_to_rich_spans(inlines, base_attrs);
+    let spans = inlines_to_rich_spans(inlines, base_attrs, link_color);
     let mut buf = glyphon::Buffer::new(font_system, metrics);
     buf.set_size(font_system, Some(width), None);
     if spans.is_empty() {
@@ -542,10 +653,11 @@ fn buffer_height(buffer: &glyphon::Buffer) -> f32 {
 fn inlines_to_rich_spans<'a>(
     inlines: &[Inline],
     base: glyphon::Attrs<'a>,
+    link_color: glyphon::Color,
 ) -> Vec<(String, glyphon::Attrs<'a>)> {
     let mut spans = Vec::new();
     for inline in inlines {
-        inline_to_span(inline, base, &mut spans);
+        inline_to_span(inline, base, link_color, &mut spans);
     }
     spans
 }
@@ -553,6 +665,7 @@ fn inlines_to_rich_spans<'a>(
 fn inline_to_span<'a>(
     inline: &Inline,
     attrs: glyphon::Attrs<'a>,
+    link_color: glyphon::Color,
     spans: &mut Vec<(String, glyphon::Attrs<'a>)>,
 ) {
     match inline {
@@ -564,20 +677,20 @@ fn inline_to_span<'a>(
         Inline::Strong(children) => {
             let bold = attrs.weight(glyphon::Weight::BOLD);
             for child in children {
-                inline_to_span(child, bold, spans);
+                inline_to_span(child, bold, link_color, spans);
             }
         }
         Inline::Emphasis(children) => {
             let italic = attrs.style(glyphon::Style::Italic);
             for child in children {
-                inline_to_span(child, italic, spans);
+                inline_to_span(child, italic, link_color, spans);
             }
         }
         Inline::Link { content, .. } => {
             // TODO(0.12): make links interactive and navigable
-            let link = attrs.color(glyphon::Color::rgb(0, 102, 204));
+            let link = attrs.color(link_color);
             for child in content {
-                inline_to_span(child, link, spans);
+                inline_to_span(child, link, link_color, spans);
             }
         }
         Inline::Code(t) => {
@@ -589,7 +702,7 @@ fn inline_to_span<'a>(
         Inline::Superscript(children) | Inline::Subscript(children) => {
             // TODO(0.14): proper super/subscript vertical positioning
             for child in children {
-                inline_to_span(child, attrs, spans);
+                inline_to_span(child, attrs, link_color, spans);
             }
         }
     }
@@ -653,6 +766,8 @@ pub(crate) struct App {
     content: ViewContent,
     render: Option<RenderState>,
     scroll_offset: f32,
+    colour_mode: ColourMode,
+    modifiers: ModifiersState,
 }
 
 impl App {
@@ -661,6 +776,8 @@ impl App {
             content,
             render: None,
             scroll_offset: 0.0,
+            colour_mode: ColourMode::Light,
+            modifiers: ModifiersState::empty(),
         }
     }
 
@@ -677,6 +794,21 @@ impl App {
         let viewport_h = render.config.height as f32;
         let max = (render.layout.total_height - viewport_h).max(0.0);
         self.scroll_offset = self.scroll_offset.clamp(0.0, max);
+    }
+
+    fn rebuild_layout(&mut self) {
+        let Some(render) = &mut self.render else { return };
+        let palette = self.colour_mode.palette();
+        render.layout = if let Some(doc) = &self.content.document {
+            DocumentLayout::build(
+                doc,
+                &mut render.font_system,
+                render.config.width as f32,
+                &palette,
+            )
+        } else {
+            DocumentLayout::new()
+        };
     }
 }
 
@@ -733,8 +865,9 @@ impl ApplicationHandler for App {
         let viewport = glyphon::Viewport::new(&device, &cache);
 
         // Build document layout
+        let palette = self.colour_mode.palette();
         let layout = if let Some(doc) = &self.content.document {
-            DocumentLayout::build(doc, &mut font_system, config.width as f32)
+            DocumentLayout::build(doc, &mut font_system, config.width as f32, &palette)
         } else {
             DocumentLayout::new()
         };
@@ -767,15 +900,21 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
 
+            WindowEvent::ModifiersChanged(new_modifiers) => {
+                self.modifiers = new_modifiers.state();
+            }
+
             WindowEvent::Resized(new_size) => {
                 render.config.width = new_size.width.max(1);
                 render.config.height = new_size.height.max(1);
                 render.surface.configure(&render.device, &render.config);
+                let palette = self.colour_mode.palette();
                 if let Some(doc) = &self.content.document {
                     render.layout = DocumentLayout::build(
                         doc,
                         &mut render.font_system,
                         render.config.width as f32,
+                        &palette,
                     );
                 }
                 self.clamp_scroll();
@@ -802,6 +941,23 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 if key_ev.state == ElementState::Pressed {
                     let viewport_h = render.config.height as f32;
+
+                    // Ctrl+T / Cmd+T — cycle colour mode
+                    if let Key::Character(ref c) = key_ev.logical_key {
+                        if c.as_str() == "t"
+                            && (self.modifiers.super_key()
+                                || self.modifiers.control_key())
+                        {
+                            self.colour_mode = self.colour_mode.next();
+                            self.rebuild_layout();
+                            self.clamp_scroll();
+                            if let Some(r) = &self.render {
+                                r.window.request_redraw();
+                            }
+                            return;
+                        }
+                    }
+
                     match key_ev.logical_key {
                         Key::Named(NamedKey::ArrowUp) => {
                             self.scroll_offset -= SCROLL_STEP;
@@ -819,7 +975,8 @@ impl ApplicationHandler for App {
                             self.scroll_offset = 0.0;
                         }
                         Key::Named(NamedKey::End) => {
-                            let max = (render.layout.total_height - viewport_h).max(0.0);
+                            let max =
+                                (render.layout.total_height - viewport_h).max(0.0);
                             self.scroll_offset = max;
                         }
                         Key::Named(NamedKey::Space) => {
@@ -835,6 +992,8 @@ impl ApplicationHandler for App {
             }
 
             WindowEvent::RedrawRequested => {
+                let palette = self.colour_mode.palette();
+
                 render.viewport.update(
                     &render.queue,
                     glyphon::Resolution {
@@ -865,7 +1024,7 @@ impl ApplicationHandler for App {
                             right: render.config.width as i32,
                             bottom: render.config.height as i32,
                         },
-                        default_color: glyphon::Color::rgb(0, 0, 0),
+                        default_color: b.color,
                         custom_glyphs: &[],
                     })
                     .collect();
@@ -893,19 +1052,22 @@ impl ApplicationHandler for App {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
 
                 {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: None,
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        ..Default::default()
-                    });
+                    let mut pass =
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: None,
+                            color_attachments: &[Some(
+                                wgpu::RenderPassColorAttachment {
+                                    view: &view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(palette.background),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                },
+                            )],
+                            depth_stencil_attachment: None,
+                            ..Default::default()
+                        });
 
                     render
                         .text_renderer
@@ -920,5 +1082,42 @@ impl ApplicationHandler for App {
 
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_colour_mode_cycles() {
+        let mode = ColourMode::Light;
+        assert_eq!(mode.next(), ColourMode::Dark);
+        assert_eq!(mode.next().next(), ColourMode::HighContrast);
+        assert_eq!(mode.next().next().next(), ColourMode::Light);
+    }
+
+    #[test]
+    fn test_light_palette_white_background() {
+        let p = ColourMode::Light.palette();
+        assert_eq!(p.background.r, 1.0);
+        assert_eq!(p.background.g, 1.0);
+        assert_eq!(p.background.b, 1.0);
+    }
+
+    #[test]
+    fn test_dark_palette_dark_background() {
+        let p = ColourMode::Dark.palette();
+        assert!(p.background.r < 0.2);
+        assert!(p.background.g < 0.2);
+        assert!(p.background.b < 0.2);
+    }
+
+    #[test]
+    fn test_high_contrast_palette_pure_black_background() {
+        let p = ColourMode::HighContrast.palette();
+        assert_eq!(p.background.r, 0.0);
+        assert_eq!(p.background.g, 0.0);
+        assert_eq!(p.background.b, 0.0);
     }
 }
