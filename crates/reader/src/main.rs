@@ -841,36 +841,187 @@ fn close_drawer() {
     resize_scroll_view_for_drawer(false);
 }
 
-/// Resize the scroll view when drawer opens/closes.
+/// Drawer animation duration
+const DRAWER_ANIMATION_DURATION: f64 = 0.25;
+/// Corner radius for the content card when drawer is open
+const DRAWER_CARD_CORNER_RADIUS: f64 = 12.0;
+/// Inset for the card effect when drawer is open
+const DRAWER_CARD_INSET: f64 = 8.0;
+
+/// Resize the scroll view when drawer opens/closes with animation.
 fn resize_scroll_view_for_drawer(drawer_open: bool) {
     WINDOW.with(|w| {
         if let Some(window) = w.borrow().as_ref() {
             if let Some(content_view) = window.contentView() {
                 let content_frame = content_view.frame();
 
-                // Find and resize the scroll view (first subview)
+                // Find and resize the scroll view (first subview above userland bar)
                 let subviews = content_view.subviews();
                 for i in 0..subviews.len() {
                     let subview = subviews.objectAtIndex(i);
-                    // Check if this is the scroll view (by checking class or position)
-                    if subview.frame().origin.y > 0.0 {
+                    // Check if this is the scroll view (by checking position)
+                    if subview.frame().origin.y > 0.0 && subview.frame().origin.y < 100.0 {
                         // This is the scroll view (above the userland bar)
-                        let new_width = if drawer_open {
-                            content_frame.size.width - DRAWER_WIDTH
+                        let (new_frame, corner_radius) = if drawer_open {
+                            // Card effect: inset from edges with rounded corners
+                            let inset = DRAWER_CARD_INSET;
+                            (
+                                NSRect::new(
+                                    NSPoint::new(inset, USERLAND_BAR_HEIGHT + inset),
+                                    NSSize::new(
+                                        content_frame.size.width - DRAWER_WIDTH - inset * 2.0,
+                                        content_frame.size.height - USERLAND_BAR_HEIGHT - inset * 2.0,
+                                    ),
+                                ),
+                                DRAWER_CARD_CORNER_RADIUS,
+                            )
                         } else {
-                            content_frame.size.width
+                            (
+                                NSRect::new(
+                                    NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
+                                    NSSize::new(
+                                        content_frame.size.width,
+                                        content_frame.size.height - USERLAND_BAR_HEIGHT,
+                                    ),
+                                ),
+                                0.0,
+                            )
                         };
-                        let new_frame = NSRect::new(
-                            NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
-                            NSSize::new(new_width, content_frame.size.height - USERLAND_BAR_HEIGHT),
-                        );
-                        subview.setFrame(new_frame);
+
+                        // Animate the frame change
+                        animate_view_frame(&subview, new_frame);
+
+                        // Set corner radius on the scroll view's layer
+                        subview.setWantsLayer(true);
+                        if let Some(layer) = subview.layer() {
+                            // Animate corner radius using raw message send
+                            animate_layer_corner_radius(&layer as *const _ as *mut std::ffi::c_void, corner_radius);
+                            // Clip to bounds for rounded corners
+                            layer.setMasksToBounds(drawer_open);
+                        }
                         break;
                     }
                 }
             }
         }
     });
+}
+
+/// Animate a view's frame using NSAnimationContext.
+fn animate_view_frame(view: &NSView, new_frame: NSRect) {
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+    }
+
+    unsafe {
+        let context_class = objc2::class!(NSAnimationContext);
+        let context_class_ptr = context_class as *const _ as *mut std::ffi::c_void;
+
+        // beginGrouping
+        let sel_begin = objc2::sel!(beginGrouping);
+        let sel_begin_ptr: *const std::ffi::c_void = std::mem::transmute(sel_begin);
+        objc_msgSend(context_class_ptr, sel_begin_ptr);
+
+        // Get current context
+        let sel_current = objc2::sel!(currentContext);
+        let sel_current_ptr: *const std::ffi::c_void = std::mem::transmute(sel_current);
+        let func_get: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> *mut std::ffi::c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let context = func_get(context_class_ptr, sel_current_ptr);
+
+        // Set duration
+        let sel_duration = objc2::sel!(setDuration:);
+        let sel_duration_ptr: *const std::ffi::c_void = std::mem::transmute(sel_duration);
+        let func_duration: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, f64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_duration(context, sel_duration_ptr, DRAWER_ANIMATION_DURATION);
+
+        // Set timing function (ease-out)
+        let timing_class = objc2::class!(CAMediaTimingFunction);
+        let timing_class_ptr = timing_class as *const _ as *mut std::ffi::c_void;
+        let ease_out_name = objc2_foundation::NSString::from_str("easeInEaseOut");
+        let sel_func_name = objc2::sel!(functionWithName:);
+        let sel_func_ptr: *const std::ffi::c_void = std::mem::transmute(sel_func_name);
+        let func_timing: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let timing_function = func_timing(timing_class_ptr, sel_func_ptr, &*ease_out_name as *const _ as *mut _);
+
+        let sel_set_timing = objc2::sel!(setTimingFunction:);
+        let sel_set_timing_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_timing);
+        let func_set_timing: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_set_timing(context, sel_set_timing_ptr, timing_function);
+
+        // Get animator proxy from view
+        let sel_animator = objc2::sel!(animator);
+        let sel_animator_ptr: *const std::ffi::c_void = std::mem::transmute(sel_animator);
+        let view_ptr = view as *const _ as *mut std::ffi::c_void;
+        let animator = func_get(view_ptr, sel_animator_ptr);
+
+        // Set frame on animator
+        let sel_set_frame = objc2::sel!(setFrame:);
+        let sel_set_frame_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_frame);
+        let func_set_frame: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, NSRect) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_set_frame(animator, sel_set_frame_ptr, new_frame);
+
+        // End grouping
+        let sel_end = objc2::sel!(endGrouping);
+        let sel_end_ptr: *const std::ffi::c_void = std::mem::transmute(sel_end);
+        objc_msgSend(context_class_ptr, sel_end_ptr);
+    }
+}
+
+/// Animate a layer's corner radius.
+fn animate_layer_corner_radius(layer_ptr: *mut std::ffi::c_void, radius: f64) {
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+    }
+
+    unsafe {
+        // Use CABasicAnimation for smooth corner radius animation
+        let anim_class = objc2::class!(CABasicAnimation);
+        let anim_class_ptr = anim_class as *const _ as *mut std::ffi::c_void;
+
+        let key_path = objc2_foundation::NSString::from_str("cornerRadius");
+        let sel_anim = objc2::sel!(animationWithKeyPath:);
+        let sel_anim_ptr: *const std::ffi::c_void = std::mem::transmute(sel_anim);
+        let func_anim: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let animation = func_anim(anim_class_ptr, sel_anim_ptr, &*key_path as *const _ as *mut _);
+
+        // Set to value
+        let sel_set_to = objc2::sel!(setToValue:);
+        let sel_set_to_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_to);
+        let to_value = objc2_foundation::NSNumber::new_f64(radius);
+        let func_set_to: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_set_to(animation, sel_set_to_ptr, &*to_value as *const _ as *mut _);
+
+        // Set duration
+        let sel_duration = objc2::sel!(setDuration:);
+        let sel_duration_ptr: *const std::ffi::c_void = std::mem::transmute(sel_duration);
+        let func_duration: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, f64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_duration(animation, sel_duration_ptr, DRAWER_ANIMATION_DURATION);
+
+        // Add animation to layer
+        let sel_add = objc2::sel!(addAnimation:forKey:);
+        let sel_add_ptr: *const std::ffi::c_void = std::mem::transmute(sel_add);
+        let anim_key = objc2_foundation::NSString::from_str("cornerRadius");
+        let func_add: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_add(layer_ptr, sel_add_ptr, animation, &*anim_key as *const _ as *mut _);
+
+        // Also set the model value using message send
+        let sel_set_radius = objc2::sel!(setCornerRadius:);
+        let sel_set_radius_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_radius);
+        let func_set_radius: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, f64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_set_radius(layer_ptr, sel_set_radius_ptr, radius);
+    }
 }
 
 /// Create the drawer view with tabs.
