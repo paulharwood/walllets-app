@@ -1,0 +1,239 @@
+//! Keyboard navigation for the reader.
+//!
+//! Provides vim-style navigation:
+//! - J/K or Arrow Down/Up: scroll by line
+//! - H/L or Shift+Tab/Tab: jump to previous/next heading
+//! - Space/Shift+Space: page down/up
+//! - Home/End or gg/G: jump to top/bottom
+//! - Escape: scroll to top
+
+use objc2::rc::Retained;
+use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSScrollView, NSTextView};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect};
+
+/// Scroll amount for single-line scroll (J/K, arrows)
+const SCROLL_LINE: f64 = 40.0;
+
+/// Page scroll factor (fraction of visible height)
+const SCROLL_PAGE_FACTOR: f64 = 0.85;
+
+// ---------------------------------------------------------------------------
+// Custom TextView with keyboard handling
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSTextView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ReaderTextView"]
+    pub struct ReaderTextView;
+
+    unsafe impl NSObjectProtocol for ReaderTextView {}
+
+    #[allow(non_snake_case)]
+    impl ReaderTextView {
+        /// Override keyDown to handle our navigation keys.
+        #[unsafe(method(keyDown:))]
+        fn keyDown(&self, event: &objc2_app_kit::NSEvent) {
+            let chars = event.charactersIgnoringModifiers();
+            let chars_str = chars.map(|s| s.to_string()).unwrap_or_default();
+            let modifiers = event.modifierFlags();
+            let has_shift = modifiers.contains(objc2_app_kit::NSEventModifierFlags::Shift);
+            let has_cmd = modifiers.contains(objc2_app_kit::NSEventModifierFlags::Command);
+
+            // Get the enclosing scroll view for scrolling operations
+            let scroll_view: Option<Retained<NSScrollView>> =
+                unsafe { msg_send![self, enclosingScrollView] };
+
+            match chars_str.as_str() {
+                // J/K: line scroll (vim style)
+                "j" if !has_cmd => {
+                    if let Some(sv) = &scroll_view {
+                        scroll_by(sv, SCROLL_LINE);
+                    }
+                }
+                "k" if !has_cmd => {
+                    if let Some(sv) = &scroll_view {
+                        scroll_by(sv, -SCROLL_LINE);
+                    }
+                }
+
+                // H/L: heading navigation (previous/next)
+                "h" if !has_cmd => {
+                    crate::jump_to_previous_heading();
+                }
+                "l" if !has_cmd => {
+                    crate::jump_to_next_heading();
+                }
+
+                // Space: page scroll
+                " " => {
+                    if let Some(sv) = &scroll_view {
+                        let visible_height = sv.contentView().bounds().size.height;
+                        let delta = visible_height * SCROLL_PAGE_FACTOR;
+                        if has_shift {
+                            scroll_by(sv, -delta);
+                        } else {
+                            scroll_by(sv, delta);
+                        }
+                    }
+                }
+
+                // Arrow keys
+                key if key == "\u{F701}" => {
+                    // Down arrow (NSDownArrowFunctionKey)
+                    if let Some(sv) = &scroll_view {
+                        scroll_by(sv, SCROLL_LINE);
+                    }
+                }
+                key if key == "\u{F700}" => {
+                    // Up arrow (NSUpArrowFunctionKey)
+                    if let Some(sv) = &scroll_view {
+                        scroll_by(sv, -SCROLL_LINE);
+                    }
+                }
+
+                // Page Up/Down
+                key if key == "\u{F72C}" => {
+                    // Page Down (NSPageDownFunctionKey)
+                    if let Some(sv) = &scroll_view {
+                        let visible_height = sv.contentView().bounds().size.height;
+                        scroll_by(sv, visible_height * SCROLL_PAGE_FACTOR);
+                    }
+                }
+                key if key == "\u{F72B}" => {
+                    // Page Up (NSPageUpFunctionKey)
+                    if let Some(sv) = &scroll_view {
+                        let visible_height = sv.contentView().bounds().size.height;
+                        scroll_by(sv, -visible_height * SCROLL_PAGE_FACTOR);
+                    }
+                }
+
+                // Home/End
+                key if key == "\u{F729}" => {
+                    // Home (NSHomeFunctionKey)
+                    if let Some(sv) = &scroll_view {
+                        scroll_to_top(sv);
+                    }
+                }
+                key if key == "\u{F72D}" => {
+                    // End (NSEndFunctionKey)
+                    if let Some(sv) = &scroll_view {
+                        scroll_to_bottom(sv);
+                    }
+                }
+
+                // Escape: scroll to top
+                key if key == "\u{1B}" => {
+                    if let Some(sv) = &scroll_view {
+                        scroll_to_top(sv);
+                    }
+                }
+
+                // G: go to bottom (vim style)
+                "G" if !has_cmd => {
+                    if let Some(sv) = &scroll_view {
+                        scroll_to_bottom(sv);
+                    }
+                }
+
+                // gg would require tracking previous key, skip for now
+                // Tab/Shift+Tab for heading navigation
+                key if key == "\t" => {
+                    if has_shift {
+                        crate::jump_to_previous_heading();
+                    } else {
+                        crate::jump_to_next_heading();
+                    }
+                }
+
+                // Pass unhandled keys to super
+                _ => unsafe {
+                    let _: () = msg_send![super(self), keyDown: event];
+                },
+            }
+        }
+
+        /// Accept first responder to receive key events.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn acceptsFirstResponder(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl ReaderTextView {
+    /// Create a new ReaderTextView with the given frame.
+    pub fn new_with_frame(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
+        unsafe {
+            let obj: Retained<Self> = msg_send![mtm.alloc::<Self>(), initWithFrame: frame];
+            obj
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scroll helpers
+// ---------------------------------------------------------------------------
+
+/// Scroll the content by the given delta (positive = down, negative = up).
+fn scroll_by(scroll_view: &NSScrollView, delta: f64) {
+    let clip_view = scroll_view.contentView();
+    let current_origin = clip_view.bounds().origin;
+    let doc_view = scroll_view.documentView();
+
+    if let Some(doc) = doc_view {
+        let doc_height = doc.frame().size.height;
+        let visible_height = clip_view.bounds().size.height;
+        let max_y = (doc_height - visible_height).max(0.0);
+
+        let new_y = (current_origin.y + delta).clamp(0.0, max_y);
+        let new_origin = NSPoint::new(current_origin.x, new_y);
+
+        clip_view.setBoundsOrigin(new_origin);
+        scroll_view.reflectScrolledClipView(&clip_view);
+    }
+}
+
+/// Scroll to the top of the document.
+fn scroll_to_top(scroll_view: &NSScrollView) {
+    let clip_view = scroll_view.contentView();
+    let current_origin = clip_view.bounds().origin;
+    let new_origin = NSPoint::new(current_origin.x, 0.0);
+
+    clip_view.setBoundsOrigin(new_origin);
+    scroll_view.reflectScrolledClipView(&clip_view);
+}
+
+/// Scroll to the bottom of the document.
+fn scroll_to_bottom(scroll_view: &NSScrollView) {
+    let clip_view = scroll_view.contentView();
+    let current_origin = clip_view.bounds().origin;
+    let doc_view = scroll_view.documentView();
+
+    if let Some(doc) = doc_view {
+        let doc_height = doc.frame().size.height;
+        let visible_height = clip_view.bounds().size.height;
+        let max_y = (doc_height - visible_height).max(0.0);
+        let new_origin = NSPoint::new(current_origin.x, max_y);
+
+        clip_view.setBoundsOrigin(new_origin);
+        scroll_view.reflectScrolledClipView(&clip_view);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scroll_constants() {
+        assert!(SCROLL_LINE > 0.0);
+        assert!(SCROLL_PAGE_FACTOR > 0.0);
+        assert!(SCROLL_PAGE_FACTOR < 1.0);
+    }
+}

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/reader",
+    "crates/reader-native",
     "crates/wallet-daemon",
     "crates/wallets-core",
 ]
