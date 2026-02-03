@@ -12,6 +12,8 @@
 //! - Cmd+0: reset font size to 100%
 //! - Cmd+[: navigate back in history
 //! - Cmd+]: navigate forward in history
+//! - Cmd+B: toggle drawer (bookmarks/history/settings)
+//! - Escape: close drawer (if open)
 
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -129,9 +131,11 @@ define_class!(
                     }
                 }
 
-                // Escape: scroll to top
+                // Escape: close drawer if open, otherwise scroll to top
                 "\u{1B}" => {
-                    if let Some(sv) = &scroll_view {
+                    if crate::is_drawer_open() {
+                        crate::toggle_drawer();
+                    } else if let Some(sv) = &scroll_view {
                         scroll_to_top(sv);
                     }
                 }
@@ -181,6 +185,11 @@ define_class!(
                 // Cmd+]: navigate forward
                 "]" if has_cmd => {
                     crate::navigate_forward();
+                }
+
+                // Cmd+B: toggle drawer (bookmarks/history/settings)
+                "b" if has_cmd => {
+                    crate::toggle_drawer();
                 }
 
                 // Pass unhandled keys to super

@@ -78,7 +78,7 @@ The GPU renderer served its purpose as a proof of concept. Production quality re
 | 0.28 | Port font scaling — Cmd+Plus/Minus with persistent preference | View | Done |
 | 0.29 | Port status bar — bottom bar with URL, status, and loading indicator | Userland | Done |
 | 0.30 | Port navigation — back/forward history, Cmd+[ and Cmd+] | Userland | Done |
-| 0.31 | Port drawer — hamburger menu with Bookmarks/History/Settings tabs | Userland | |
+| 0.31 | Port drawer — hamburger menu with Bookmarks/History/Settings tabs | Userland | Done |
 | 0.32 | Retire wgpu renderer — remove `crates/reader`, rename `reader-native` to `reader` | — | |
 
 ---

@@ -67,6 +67,10 @@ const USERLAND_BAR_HEIGHT: f64 = 28.0;
 const USERLAND_BAR_PADDING: f64 = 8.0;
 /// Width reserved for status panel on the right
 const STATUS_PANEL_WIDTH: f64 = 200.0;
+/// Width of hamburger button
+const HAMBURGER_BUTTON_WIDTH: f64 = 32.0;
+/// Width of drawer panel when open
+const DRAWER_WIDTH: f64 = 250.0;
 
 // Store window globally to prevent deallocation
 thread_local! {
@@ -91,6 +95,12 @@ thread_local! {
     static HISTORY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Current position in history (index into HISTORY).
     static HISTORY_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Drawer open state.
+    static DRAWER_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Drawer view.
+    static DRAWER_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
+    /// Hamburger button.
+    static HAMBURGER_BUTTON: RefCell<Option<Retained<objc2_app_kit::NSButton>>> = const { RefCell::new(None) };
 }
 
 // Store registered CGFonts for direct CTFont creation
@@ -497,7 +507,8 @@ fn create_userland_bar(
     }
 
     // User input field (URL display, left side)
-    let input_width = content_rect.size.width - STATUS_PANEL_WIDTH - USERLAND_BAR_PADDING * 3.0;
+    // Reserve space for: padding + input + padding + status + padding + hamburger + padding
+    let input_width = content_rect.size.width - STATUS_PANEL_WIDTH - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING * 4.0;
     let input_frame = NSRect::new(
         NSPoint::new(USERLAND_BAR_PADDING, 4.0),
         NSSize::new(input_width, USERLAND_BAR_HEIGHT - 8.0),
@@ -521,9 +532,9 @@ fn create_userland_bar(
     // Autoresizing: stretch width with window
     user_input.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
 
-    // Status panel (right side)
+    // Status panel (between input and hamburger)
     let panel_frame = NSRect::new(
-        NSPoint::new(content_rect.size.width - STATUS_PANEL_WIDTH - USERLAND_BAR_PADDING, 4.0),
+        NSPoint::new(content_rect.size.width - STATUS_PANEL_WIDTH - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING * 2.0, 4.0),
         NSSize::new(STATUS_PANEL_WIDTH, USERLAND_BAR_HEIGHT - 8.0),
     );
     let status_panel = NSTextField::initWithFrame(mtm.alloc(), panel_frame);
@@ -543,9 +554,39 @@ fn create_userland_bar(
     // Autoresizing: keep on right side
     status_panel.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
 
+    // Hamburger button (far right)
+    let hamburger_frame = NSRect::new(
+        NSPoint::new(content_rect.size.width - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING, 2.0),
+        NSSize::new(HAMBURGER_BUTTON_WIDTH, USERLAND_BAR_HEIGHT - 4.0),
+    );
+    let hamburger = objc2_app_kit::NSButton::initWithFrame(mtm.alloc(), hamburger_frame);
+    hamburger.setTitle(&objc2_foundation::NSString::from_str("☰"));
+    #[allow(deprecated)]
+    hamburger.setBezelStyle(objc2_app_kit::NSBezelStyle::Inline);
+    hamburger.setBordered(false);
+
+    // Style hamburger button text
+    let hamburger_font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
+    unsafe {
+        let _: () = objc2::msg_send![&hamburger, setFont: &*hamburger_font];
+    }
+
+    // Set action for hamburger button
+    unsafe {
+        hamburger.setTarget(Some(&hamburger));
+        hamburger.setAction(Some(objc2::sel!(toggleDrawer)));
+    }
+
+    // Autoresizing: keep on right side
+    hamburger.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
+
+    // Store hamburger button reference
+    HAMBURGER_BUTTON.with(|hb| *hb.borrow_mut() = Some(hamburger.clone()));
+
     // Add fields to bar
     bar.addSubview(&user_input);
     bar.addSubview(&status_panel);
+    bar.addSubview(&hamburger);
 
     (bar, user_input, status_panel)
 }
@@ -576,6 +617,177 @@ fn set_url(url: &str) {
             input.setStringValue(&objc2_foundation::NSString::from_str(url));
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Drawer
+// ---------------------------------------------------------------------------
+
+/// Check if the drawer is open.
+pub(crate) fn is_drawer_open() -> bool {
+    DRAWER_OPEN.with(|d| d.get())
+}
+
+/// Toggle the drawer open/closed.
+pub(crate) fn toggle_drawer() {
+    let is_open = DRAWER_OPEN.with(|d| d.get());
+
+    if is_open {
+        close_drawer();
+    } else {
+        open_drawer();
+    }
+}
+
+/// Open the drawer.
+fn open_drawer() {
+    DRAWER_OPEN.with(|d| d.set(true));
+
+    // Create drawer view if needed
+    DRAWER_VIEW.with(|dv| {
+        if dv.borrow().is_none() {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let drawer = create_drawer_view(mtm);
+                *dv.borrow_mut() = Some(drawer);
+            }
+        }
+    });
+
+    // Add drawer view to window and animate
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            if let Some(content_view) = window.contentView() {
+                DRAWER_VIEW.with(|dv| {
+                    if let Some(drawer) = dv.borrow().as_ref() {
+                        // Position drawer on the right side
+                        let content_frame = content_view.frame();
+                        let drawer_frame = NSRect::new(
+                            NSPoint::new(content_frame.size.width - DRAWER_WIDTH, USERLAND_BAR_HEIGHT),
+                            NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
+                        );
+                        drawer.setFrame(drawer_frame);
+                        drawer.setHidden(false);
+
+                        // Add to content view if not already
+                        if unsafe { drawer.superview() }.is_none() {
+                            content_view.addSubview(drawer);
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    // Shrink scroll view to make room
+    resize_scroll_view_for_drawer(true);
+}
+
+/// Close the drawer.
+fn close_drawer() {
+    DRAWER_OPEN.with(|d| d.set(false));
+
+    // Hide drawer view
+    DRAWER_VIEW.with(|dv| {
+        if let Some(drawer) = dv.borrow().as_ref() {
+            drawer.setHidden(true);
+        }
+    });
+
+    // Restore scroll view size
+    resize_scroll_view_for_drawer(false);
+}
+
+/// Resize the scroll view when drawer opens/closes.
+fn resize_scroll_view_for_drawer(drawer_open: bool) {
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            if let Some(content_view) = window.contentView() {
+                let content_frame = content_view.frame();
+
+                // Find and resize the scroll view (first subview)
+                let subviews = content_view.subviews();
+                for i in 0..subviews.len() {
+                    let subview = subviews.objectAtIndex(i);
+                    // Check if this is the scroll view (by checking class or position)
+                    if subview.frame().origin.y > 0.0 {
+                        // This is the scroll view (above the userland bar)
+                        let new_width = if drawer_open {
+                            content_frame.size.width - DRAWER_WIDTH
+                        } else {
+                            content_frame.size.width
+                        };
+                        let new_frame = NSRect::new(
+                            NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
+                            NSSize::new(new_width, content_frame.size.height - USERLAND_BAR_HEIGHT),
+                        );
+                        subview.setFrame(new_frame);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Create the drawer view with tabs.
+fn create_drawer_view(mtm: MainThreadMarker) -> Retained<NSView> {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(DRAWER_WIDTH, 400.0));
+    let drawer = NSView::initWithFrame(mtm.alloc(), frame);
+
+    // Dark background
+    drawer.setWantsLayer(true);
+    if let Some(layer) = drawer.layer() {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
+        }
+
+        unsafe {
+            let cg_color = CGColorCreateGenericRGB(0.12, 0.12, 0.12, 1.0);
+            #[link(name = "objc", kind = "dylib")]
+            extern "C" {
+                fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+            }
+            let sel = objc2::sel!(setBackgroundColor:);
+            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
+            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
+            objc_msgSend(layer_ptr, sel_ptr, cg_color);
+        }
+    }
+
+    // Add tab labels
+    let tabs = [
+        ("Bookmarks", [0.30, 0.85, 0.40]),  // green
+        ("History", [0.95, 0.55, 0.30]),    // orange
+        ("Settings", [0.55, 0.75, 0.90]),   // blue
+    ];
+
+    for (i, (name, color)) in tabs.iter().enumerate() {
+        let y = frame.size.height - 60.0 - (i as f64 * 50.0);
+
+        // Tab label
+        let label_frame = NSRect::new(
+            NSPoint::new(20.0, y),
+            NSSize::new(DRAWER_WIDTH - 40.0, 40.0),
+        );
+        let label = NSTextField::initWithFrame(mtm.alloc(), label_frame);
+        label.setBezeled(false);
+        label.setDrawsBackground(false);
+        label.setEditable(false);
+        label.setSelectable(false);
+
+        let text_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+            color[0], color[1], color[2], 1.0,
+        );
+        label.setTextColor(Some(&text_color));
+        let font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
+        label.setFont(Some(&font));
+        label.setStringValue(&objc2_foundation::NSString::from_str(name));
+
+        drawer.addSubview(&label);
+    }
+
+    drawer
 }
 
 // ---------------------------------------------------------------------------
