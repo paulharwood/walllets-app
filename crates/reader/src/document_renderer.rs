@@ -692,6 +692,25 @@ fn append_title(
     attributed.appendAttributedString(&segment);
 }
 
+/// Check if a URL is an external link (not a Wikipedia internal link)
+fn is_external_link(url: &str) -> bool {
+    // Internal links start with /wiki/ or are full Wikipedia URLs
+    if url.starts_with("/wiki/") {
+        return false;
+    }
+    if url.starts_with("https://en.wikipedia.org/wiki/")
+        || url.starts_with("https://wikipedia.org/wiki/")
+        || url.starts_with("#")
+    {
+        return false;
+    }
+    // Everything else is external
+    true
+}
+
+/// External link indicator character (arrow pointing up-right)
+const EXTERNAL_LINK_ICON: &str = "\u{2009}↗"; // thin space + arrow
+
 /// Append a clickable link with underline
 fn append_link(
     attributed: &NSMutableAttributedString,
@@ -701,7 +720,15 @@ fn append_link(
     line_height: f64,
     color: [f64; 3],
 ) {
-    let ns_string = NSString::from_str(text);
+    let is_external = is_external_link(url);
+
+    // Add icon for external links
+    let display_text = if is_external {
+        format!("{}{}", text, EXTERNAL_LINK_ICON)
+    } else {
+        text.to_string()
+    };
+    let ns_string = NSString::from_str(&display_text);
 
     let font = match cgfont_to_nsfont(FontStyle::Regular, font_size) {
         Some(f) => f,
@@ -744,15 +771,17 @@ fn append_link(
             range,
         );
 
-        // Add underline
+        // Add underline (only for the text part, not the icon)
+        let text_len = text.len();
+        let text_range = objc2_foundation::NSRange::new(0, text_len);
         let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
         segment.addAttribute_value_range(
             objc2_app_kit::NSUnderlineStyleAttributeName,
             &underline_style,
-            range,
+            text_range,
         );
 
-        // Add link URL
+        // Add link URL (whole thing is clickable)
         if let Some(url) = ns_url {
             segment.addAttribute_value_range(
                 objc2_app_kit::NSLinkAttributeName,
