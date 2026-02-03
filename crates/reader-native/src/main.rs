@@ -18,7 +18,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSScrollView, NSTextView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSScrollView, NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 
 use crate::keyboard::ReaderTextView;
@@ -57,6 +57,17 @@ const MAX_CONTENT_WIDTH: f64 = 580.0;
 // Margin on each side of the text
 const TEXT_INSET: f64 = 80.0;
 
+// ---------------------------------------------------------------------------
+// Userland bar constants
+// ---------------------------------------------------------------------------
+
+/// Height of the userland bar at bottom of window
+const USERLAND_BAR_HEIGHT: f64 = 28.0;
+/// Padding inside the userland bar
+const USERLAND_BAR_PADDING: f64 = 8.0;
+/// Width reserved for status panel on the right
+const STATUS_PANEL_WIDTH: f64 = 200.0;
+
 // Store window globally to prevent deallocation
 thread_local! {
     static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
@@ -70,6 +81,12 @@ thread_local! {
     static COLOUR_MODE: RefCell<ColourMode> = const { RefCell::new(ColourMode::Light) };
     /// Current document (for re-rendering on mode change).
     static CURRENT_DOCUMENT: RefCell<Option<wallets_core::Document>> = const { RefCell::new(None) };
+    /// URL display field (Userland).
+    static USER_INPUT: RefCell<Option<Retained<objc2_app_kit::NSTextField>>> = const { RefCell::new(None) };
+    /// Status panel showing codes, font size, colour mode (Userland).
+    static STATUS_PANEL: RefCell<Option<Retained<objc2_app_kit::NSTextField>>> = const { RefCell::new(None) };
+    /// Current URL being displayed.
+    static CURRENT_URL: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 // Store registered CGFonts for direct CTFont creation
@@ -126,9 +143,26 @@ define_class!(
             let mtm = MainThreadMarker::from(self);
             let window = create_window(mtm);
 
-            // Create scroll view with text view
+            // Get content rect and create container view
             let content_rect = window.contentView().unwrap().frame();
-            let scroll_view = create_scroll_view(content_rect, mtm);
+            let container = NSView::initWithFrame(mtm.alloc(), content_rect);
+
+            // Create userland bar at bottom
+            let (userland_bar, user_input, status_panel) = create_userland_bar(content_rect, mtm);
+
+            // Set initial URL in user input
+            let url = CURRENT_URL.with(|u| u.borrow().clone());
+            user_input.setStringValue(&objc2_foundation::NSString::from_str(&url));
+
+            USER_INPUT.with(|ui| *ui.borrow_mut() = Some(user_input));
+            STATUS_PANEL.with(|sp| *sp.borrow_mut() = Some(status_panel));
+
+            // Create scroll view (above userland bar)
+            let scroll_rect = NSRect::new(
+                NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
+                NSSize::new(content_rect.size.width, content_rect.size.height - USERLAND_BAR_HEIGHT),
+            );
+            let scroll_view = create_scroll_view(scroll_rect, mtm);
             let text_view = create_text_view(&scroll_view, mtm);
 
             // Store text view for later updates
@@ -138,8 +172,22 @@ define_class!(
             let loading_text = objc2_foundation::NSString::from_str("Loading...");
             text_view.setString(&loading_text);
 
-            // Add scroll view to window
-            window.setContentView(Some(&scroll_view));
+            // Add subviews to container
+            container.addSubview(&scroll_view);
+            container.addSubview(&userland_bar);
+
+            // Enable autoresizing for scroll view
+            scroll_view.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            // Userland bar: fixed height, width stretches
+            userland_bar.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
+            );
+
+            // Set container as content view
+            window.setContentView(Some(&container));
 
             // Show window
             window.center();
@@ -398,8 +446,134 @@ fn configure_link_appearance(text_view: &ReaderTextView) {
 }
 
 // ---------------------------------------------------------------------------
-// Document Display
+// Userland Bar Creation
 // ---------------------------------------------------------------------------
+
+/// Create the userland bar containing URL input and status panel.
+/// Returns (container_view, user_input_field, status_panel_field).
+fn create_userland_bar(
+    content_rect: NSRect,
+    mtm: MainThreadMarker,
+) -> (Retained<NSView>, Retained<NSTextField>, Retained<NSTextField>) {
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+
+    // Container view for the bar
+    let bar_frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(content_rect.size.width, USERLAND_BAR_HEIGHT),
+    );
+    let bar = NSView::initWithFrame(mtm.alloc(), bar_frame);
+
+    // Bar background colour (slightly darker than document background)
+    let bg = palette.background;
+    let darken = 0.02;
+    let r = (bg[0] - darken).max(0.0);
+    let g = (bg[1] - darken).max(0.0);
+    let b = (bg[2] - darken).max(0.0);
+
+    bar.setWantsLayer(true);
+    if let Some(layer) = bar.layer() {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
+        }
+
+        unsafe {
+            let cg_color = CGColorCreateGenericRGB(r, g, b, 1.0);
+            // Use raw objc_msgSend to avoid RefEncode requirement
+            #[link(name = "objc", kind = "dylib")]
+            extern "C" {
+                fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+            }
+            let sel = objc2::sel!(setBackgroundColor:);
+            let layer_ptr: *mut std::ffi::c_void = std::mem::transmute(&*layer);
+            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
+            objc_msgSend(layer_ptr, sel_ptr, cg_color);
+        }
+    }
+
+    // User input field (URL display, left side)
+    let input_width = content_rect.size.width - STATUS_PANEL_WIDTH - USERLAND_BAR_PADDING * 3.0;
+    let input_frame = NSRect::new(
+        NSPoint::new(USERLAND_BAR_PADDING, 4.0),
+        NSSize::new(input_width, USERLAND_BAR_HEIGHT - 8.0),
+    );
+    let user_input = NSTextField::initWithFrame(mtm.alloc(), input_frame);
+
+    // Style the input field
+    user_input.setBezeled(false);
+    user_input.setDrawsBackground(false);
+    user_input.setEditable(false);
+    user_input.setSelectable(true);
+    let body_color = palette.body;
+    let text_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+        body_color[0], body_color[1], body_color[2], 0.7,
+    );
+    user_input.setTextColor(Some(&text_color));
+    let font = unsafe { objc2_app_kit::NSFont::monospacedSystemFontOfSize_weight(11.0, objc2_app_kit::NSFontWeightRegular) };
+    user_input.setFont(Some(&font));
+    user_input.setStringValue(&objc2_foundation::NSString::from_str(""));
+
+    // Autoresizing: stretch width with window
+    user_input.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
+
+    // Status panel (right side)
+    let panel_frame = NSRect::new(
+        NSPoint::new(content_rect.size.width - STATUS_PANEL_WIDTH - USERLAND_BAR_PADDING, 4.0),
+        NSSize::new(STATUS_PANEL_WIDTH, USERLAND_BAR_HEIGHT - 8.0),
+    );
+    let status_panel = NSTextField::initWithFrame(mtm.alloc(), panel_frame);
+
+    // Style the status panel
+    status_panel.setBezeled(false);
+    status_panel.setDrawsBackground(false);
+    status_panel.setEditable(false);
+    status_panel.setSelectable(false);
+    status_panel.setTextColor(Some(&text_color));
+    status_panel.setFont(Some(&font));
+    status_panel.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+
+    // Initial status
+    update_status_panel_text(&status_panel);
+
+    // Autoresizing: keep on right side
+    status_panel.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
+
+    // Add fields to bar
+    bar.addSubview(&user_input);
+    bar.addSubview(&status_panel);
+
+    (bar, user_input, status_panel)
+}
+
+/// Update the status panel text with current font scale and colour mode.
+fn update_status_panel_text(panel: &NSTextField) {
+    let scale = document_renderer::font_scale();
+    let mode = COLOUR_MODE.with(|m| *m.borrow());
+
+    let status_text = format!("{:.0}%  {}", scale * 100.0, mode.name());
+    panel.setStringValue(&objc2_foundation::NSString::from_str(&status_text));
+}
+
+/// Update the status panel (call after font scale or colour mode changes).
+pub(crate) fn refresh_status_panel() {
+    STATUS_PANEL.with(|sp| {
+        if let Some(panel) = sp.borrow().as_ref() {
+            update_status_panel_text(panel);
+        }
+    });
+}
+
+/// Set the URL displayed in the user input field.
+#[allow(dead_code)]  // Will be used when URL navigation is implemented
+pub(crate) fn set_url(url: &str) {
+    CURRENT_URL.with(|u| *u.borrow_mut() = url.to_string());
+    USER_INPUT.with(|ui| {
+        if let Some(input) = ui.borrow().as_ref() {
+            input.setStringValue(&objc2_foundation::NSString::from_str(url));
+        }
+    });
+}
 
 // ---------------------------------------------------------------------------
 // Heading Navigation (for keyboard.rs)
@@ -477,8 +651,8 @@ pub(crate) fn increase_font_scale() {
     let new_scale = current + document_renderer::FONT_SCALE_STEP;
     document_renderer::set_font_scale(new_scale);
 
-    let actual = document_renderer::font_scale();
-    eprintln!("Font scale: {:.0}%", actual * 100.0);
+    // Update status panel
+    refresh_status_panel();
 
     // Re-render the document with new scale
     let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
@@ -493,8 +667,8 @@ pub(crate) fn decrease_font_scale() {
     let new_scale = current - document_renderer::FONT_SCALE_STEP;
     document_renderer::set_font_scale(new_scale);
 
-    let actual = document_renderer::font_scale();
-    eprintln!("Font scale: {:.0}%", actual * 100.0);
+    // Update status panel
+    refresh_status_panel();
 
     // Re-render the document with new scale
     let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
@@ -507,7 +681,8 @@ pub(crate) fn decrease_font_scale() {
 pub(crate) fn reset_font_scale() {
     document_renderer::set_font_scale(1.0);
 
-    eprintln!("Font scale: 100%");
+    // Update status panel
+    refresh_status_panel();
 
     // Re-render the document with new scale
     let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
@@ -529,10 +704,11 @@ pub(crate) fn cycle_colour_mode() {
         *mode
     });
 
-    eprintln!("Colour mode: {}", new_mode.name());
-
     // Apply the new mode to window/views
     apply_colour_mode(new_mode);
+
+    // Update status panel
+    refresh_status_panel();
 
     // Re-render the document with new colours
     // Clone the document first to release the borrow before calling display_document
@@ -715,6 +891,9 @@ fn main() {
     let uri = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "hello://".to_string());
+
+    // Store initial URL for display
+    CURRENT_URL.with(|u| *u.borrow_mut() = uri.clone());
 
     eprintln!("Resolving {uri}...");
 
