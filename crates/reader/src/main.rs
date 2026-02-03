@@ -101,6 +101,8 @@ thread_local! {
     static DRAWER_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
     /// Hamburger button.
     static HAMBURGER_BUTTON: RefCell<Option<Retained<objc2_app_kit::NSButton>>> = const { RefCell::new(None) };
+    /// Top fade gradient view.
+    static TOP_FADE_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
 }
 
 // Store registered CGFonts for direct CTFont creation
@@ -186,9 +188,14 @@ define_class!(
             let loading_text = objc2_foundation::NSString::from_str("Loading...");
             text_view.setString(&loading_text);
 
+            // Create top fade gradient view
+            let top_fade = create_top_fade_view(content_rect, mtm);
+            TOP_FADE_VIEW.with(|tf| *tf.borrow_mut() = Some(top_fade.clone()));
+
             // Add subviews to container
             container.addSubview(&scroll_view);
             container.addSubview(&userland_bar);
+            container.addSubview(&top_fade); // On top of scroll view
 
             // Enable autoresizing for scroll view
             scroll_view.setAutoresizingMask(
@@ -198,6 +205,11 @@ define_class!(
             // Userland bar: fixed height, width stretches
             userland_bar.setAutoresizingMask(
                 objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
+            );
+            // Top fade: fixed height at top, width stretches
+            top_fade.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin,
             );
 
             // Set container as content view
@@ -329,13 +341,18 @@ fn update_text_container_width() {
 // Window Creation
 // ---------------------------------------------------------------------------
 
+/// Height of the fade gradient at top of text view
+const TOP_FADE_HEIGHT: f64 = 40.0;
+
 fn create_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 900.0));
 
+    // Use FullSizeContentView to extend content behind the title bar
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
 
     // SAFETY: All parameters are valid
     let window = unsafe {
@@ -347,6 +364,13 @@ fn create_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
             false,
         )
     };
+
+    // Make title bar transparent and hide title
+    window.setTitlebarAppearsTransparent(true);
+    unsafe {
+        // NSWindowTitleHidden = 1
+        let _: () = objc2::msg_send![&window, setTitleVisibility: 1i64];
+    }
 
     // Set title based on AA mode
     let aa_mode = AA_MODE.with(|m| m.get());
@@ -368,6 +392,126 @@ fn create_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     unsafe { window.setReleasedWhenClosed(false) };
 
     window
+}
+
+// ---------------------------------------------------------------------------
+// Top Fade Gradient View
+// ---------------------------------------------------------------------------
+
+/// Create a gradient view that fades from background color to transparent at the top.
+fn create_top_fade_view(content_rect: NSRect, mtm: MainThreadMarker) -> Retained<NSView> {
+    let fade_frame = NSRect::new(
+        NSPoint::new(0.0, content_rect.size.height - TOP_FADE_HEIGHT),
+        NSSize::new(content_rect.size.width, TOP_FADE_HEIGHT),
+    );
+    let fade_view = NSView::initWithFrame(mtm.alloc(), fade_frame);
+
+    // Enable layer backing for gradient
+    fade_view.setWantsLayer(true);
+
+    // Update the gradient with current colour mode
+    update_top_fade_gradient(&fade_view);
+
+    // Don't intercept mouse events - let them pass through
+    unsafe {
+        let _: () = objc2::msg_send![&fade_view, setAcceptsMouseMovedEvents: false];
+    }
+
+    fade_view
+}
+
+/// Update the top fade gradient for the current colour mode.
+fn update_top_fade_gradient(fade_view: &NSView) {
+    if let Some(layer) = fade_view.layer() {
+        let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+        let bg = palette.background;
+
+        #[link(name = "QuartzCore", kind = "framework")]
+        extern "C" {}
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
+        }
+
+        #[link(name = "objc", kind = "dylib")]
+        extern "C" {
+            fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+            fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+        }
+
+        unsafe {
+            // Create a CAGradientLayer using objc_getClass
+            let class_name = b"CAGradientLayer\0";
+            let gradient_class = objc_getClass(class_name.as_ptr() as *const _);
+            let sel_layer = objc2::sel!(layer);
+            let sel_layer_ptr: *const std::ffi::c_void = std::mem::transmute(sel_layer);
+            let gradient_layer: *mut std::ffi::c_void = {
+                let func: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> *mut std::ffi::c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+                func(gradient_class, sel_layer_ptr)
+            };
+
+            // Set frame to match fade view bounds
+            let bounds = fade_view.bounds();
+            let frame_struct = [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height];
+            let sel_set_frame = objc2::sel!(setFrame:);
+            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_frame);
+            let func: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, [f64; 4]) =
+                std::mem::transmute(objc_msgSend as *const ());
+            func(gradient_layer, sel_ptr, frame_struct);
+
+            // Create colors: opaque at top, transparent at bottom
+            let opaque_color = CGColorCreateGenericRGB(bg[0], bg[1], bg[2], 1.0);
+            let transparent_color = CGColorCreateGenericRGB(bg[0], bg[1], bg[2], 0.0);
+
+            // Create NSArray of colors using arrayWithObjects:count:
+            let colors: [*mut std::ffi::c_void; 2] = [opaque_color, transparent_color];
+            let array_class_name = b"NSArray\0";
+            let array_class = objc_getClass(array_class_name.as_ptr() as *const _);
+            let sel_array = objc2::sel!(arrayWithObjects:count:);
+            let sel_array_ptr: *const std::ffi::c_void = std::mem::transmute(sel_array);
+            let func: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const *mut std::ffi::c_void, usize) -> *mut std::ffi::c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let colors_array = func(array_class, sel_array_ptr, colors.as_ptr(), 2);
+
+            // Set colors
+            let sel_set_colors = objc2::sel!(setColors:);
+            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_colors);
+            let func: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            func(gradient_layer, sel_ptr, colors_array);
+
+            // Set start and end points (CGPoint structs)
+            // startPoint: (0.5, 0.0) - top center
+            // endPoint: (0.5, 1.0) - bottom center
+            let sel_set_start = objc2::sel!(setStartPoint:);
+            let sel_start_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_start);
+            let func: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, [f64; 2]) =
+                std::mem::transmute(objc_msgSend as *const ());
+            func(gradient_layer, sel_start_ptr, [0.5, 0.0]);
+
+            let sel_set_end = objc2::sel!(setEndPoint:);
+            let sel_end_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_end);
+            func(gradient_layer, sel_end_ptr, [0.5, 1.0]);
+
+            // Remove existing sublayers
+            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
+            let sel_sublayers = objc2::sel!(setSublayers:);
+            let sel_sub_ptr: *const std::ffi::c_void = std::mem::transmute(sel_sublayers);
+            let func: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            // Create array with just the gradient layer
+            let layers_array = {
+                let layers: [*mut std::ffi::c_void; 1] = [gradient_layer];
+                let func: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *const *mut std::ffi::c_void, usize) -> *mut std::ffi::c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+                func(array_class, sel_array_ptr, layers.as_ptr(), 1)
+            };
+            func(layer_ptr, sel_sub_ptr, layers_array);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1090,6 +1234,13 @@ fn apply_colour_mode(mode: ColourMode) {
 
             // Update link appearance for new palette
             configure_link_appearance_with_palette(text_view, &palette);
+        }
+    });
+
+    // Update top fade gradient
+    TOP_FADE_VIEW.with(|tf| {
+        if let Some(fade_view) = tf.borrow().as_ref() {
+            update_top_fade_gradient(fade_view);
         }
     });
 }
