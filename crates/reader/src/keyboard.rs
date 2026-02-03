@@ -263,10 +263,14 @@ impl ReaderTextView {
 }
 
 // ---------------------------------------------------------------------------
-// Scroll helpers
+// Scroll helpers with animation
 // ---------------------------------------------------------------------------
 
+/// Animation duration for scroll operations (seconds)
+const SCROLL_ANIMATION_DURATION: f64 = 0.15;
+
 /// Scroll the content by the given delta (positive = down, negative = up).
+/// Uses smooth animated scrolling.
 fn scroll_by(scroll_view: &NSScrollView, delta: f64) {
     let clip_view = scroll_view.contentView();
     let current_origin = clip_view.bounds().origin;
@@ -280,22 +284,20 @@ fn scroll_by(scroll_view: &NSScrollView, delta: f64) {
         let new_y = (current_origin.y + delta).clamp(0.0, max_y);
         let new_origin = NSPoint::new(current_origin.x, new_y);
 
-        clip_view.setBoundsOrigin(new_origin);
-        scroll_view.reflectScrolledClipView(&clip_view);
+        animate_scroll_to(scroll_view, &clip_view, new_origin);
     }
 }
 
-/// Scroll to the top of the document.
+/// Scroll to the top of the document with animation.
 fn scroll_to_top(scroll_view: &NSScrollView) {
     let clip_view = scroll_view.contentView();
     let current_origin = clip_view.bounds().origin;
     let new_origin = NSPoint::new(current_origin.x, 0.0);
 
-    clip_view.setBoundsOrigin(new_origin);
-    scroll_view.reflectScrolledClipView(&clip_view);
+    animate_scroll_to(scroll_view, &clip_view, new_origin);
 }
 
-/// Scroll to the bottom of the document.
+/// Scroll to the bottom of the document with animation.
 fn scroll_to_bottom(scroll_view: &NSScrollView) {
     let clip_view = scroll_view.contentView();
     let current_origin = clip_view.bounds().origin;
@@ -307,9 +309,81 @@ fn scroll_to_bottom(scroll_view: &NSScrollView) {
         let max_y = (doc_height - visible_height).max(0.0);
         let new_origin = NSPoint::new(current_origin.x, max_y);
 
-        clip_view.setBoundsOrigin(new_origin);
-        scroll_view.reflectScrolledClipView(&clip_view);
+        animate_scroll_to(scroll_view, &clip_view, new_origin);
     }
+}
+
+/// Animate scroll to a new origin point using NSAnimationContext.
+fn animate_scroll_to(
+    scroll_view: &NSScrollView,
+    clip_view: &objc2_app_kit::NSClipView,
+    new_origin: NSPoint,
+) {
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+    }
+
+    unsafe {
+        let context_class = objc2::class!(NSAnimationContext);
+        let context_class_ptr = context_class as *const _ as *mut std::ffi::c_void;
+
+        // beginGrouping
+        let sel_begin = objc2::sel!(beginGrouping);
+        let sel_begin_ptr: *const std::ffi::c_void = std::mem::transmute(sel_begin);
+        objc_msgSend(context_class_ptr, sel_begin_ptr);
+
+        // Get current context
+        let sel_current = objc2::sel!(currentContext);
+        let sel_current_ptr: *const std::ffi::c_void = std::mem::transmute(sel_current);
+        let func_get: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> *mut std::ffi::c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let context = func_get(context_class_ptr, sel_current_ptr);
+
+        // Set duration
+        let sel_duration = objc2::sel!(setDuration:);
+        let sel_duration_ptr: *const std::ffi::c_void = std::mem::transmute(sel_duration);
+        let func_duration: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, f64) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_duration(context, sel_duration_ptr, SCROLL_ANIMATION_DURATION);
+
+        // Set timing function (ease-out for natural deceleration)
+        let timing_class = objc2::class!(CAMediaTimingFunction);
+        let timing_class_ptr = timing_class as *const _ as *mut std::ffi::c_void;
+        let ease_out_name = NSString::from_str("easeOut");
+        let sel_func_name = objc2::sel!(functionWithName:);
+        let sel_func_ptr: *const std::ffi::c_void = std::mem::transmute(sel_func_name);
+        let func_timing: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let timing_function = func_timing(timing_class_ptr, sel_func_ptr, &*ease_out_name as *const _ as *mut _);
+
+        let sel_set_timing = objc2::sel!(setTimingFunction:);
+        let sel_set_timing_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_timing);
+        let func_set_timing: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_set_timing(context, sel_set_timing_ptr, timing_function);
+
+        // Get animator proxy from clip view
+        let sel_animator = objc2::sel!(animator);
+        let sel_animator_ptr: *const std::ffi::c_void = std::mem::transmute(sel_animator);
+        let clip_view_ptr = clip_view as *const _ as *mut std::ffi::c_void;
+        let animator = func_get(clip_view_ptr, sel_animator_ptr);
+
+        // Set bounds origin on animator
+        let sel_set_bounds = objc2::sel!(setBoundsOrigin:);
+        let sel_set_bounds_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_bounds);
+        let func_set_origin: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, NSPoint) =
+            std::mem::transmute(objc_msgSend as *const ());
+        func_set_origin(animator, sel_set_bounds_ptr, new_origin);
+
+        // End grouping
+        let sel_end = objc2::sel!(endGrouping);
+        let sel_end_ptr: *const std::ffi::c_void = std::mem::transmute(sel_end);
+        objc_msgSend(context_class_ptr, sel_end_ptr);
+    }
+
+    // Reflect the scroll (will update scrollers)
+    scroll_view.reflectScrolledClipView(clip_view);
 }
 
 // ---------------------------------------------------------------------------
