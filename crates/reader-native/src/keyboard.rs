@@ -6,6 +6,7 @@
 //! - Space/Shift+Space: page down/up
 //! - Home/End or gg/G: jump to top/bottom
 //! - Escape: scroll to top
+//! - Cmd+T: cycle colour mode (Light → Dark → High Contrast)
 
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -80,13 +81,13 @@ define_class!(
                 }
 
                 // Arrow keys
-                key if key == "\u{F701}" => {
+                "\u{F701}" => {
                     // Down arrow (NSDownArrowFunctionKey)
                     if let Some(sv) = &scroll_view {
                         scroll_by(sv, SCROLL_LINE);
                     }
                 }
-                key if key == "\u{F700}" => {
+                "\u{F700}" => {
                     // Up arrow (NSUpArrowFunctionKey)
                     if let Some(sv) = &scroll_view {
                         scroll_by(sv, -SCROLL_LINE);
@@ -94,14 +95,14 @@ define_class!(
                 }
 
                 // Page Up/Down
-                key if key == "\u{F72C}" => {
+                "\u{F72C}" => {
                     // Page Down (NSPageDownFunctionKey)
                     if let Some(sv) = &scroll_view {
                         let visible_height = sv.contentView().bounds().size.height;
                         scroll_by(sv, visible_height * SCROLL_PAGE_FACTOR);
                     }
                 }
-                key if key == "\u{F72B}" => {
+                "\u{F72B}" => {
                     // Page Up (NSPageUpFunctionKey)
                     if let Some(sv) = &scroll_view {
                         let visible_height = sv.contentView().bounds().size.height;
@@ -110,13 +111,13 @@ define_class!(
                 }
 
                 // Home/End
-                key if key == "\u{F729}" => {
+                "\u{F729}" => {
                     // Home (NSHomeFunctionKey)
                     if let Some(sv) = &scroll_view {
                         scroll_to_top(sv);
                     }
                 }
-                key if key == "\u{F72D}" => {
+                "\u{F72D}" => {
                     // End (NSEndFunctionKey)
                     if let Some(sv) = &scroll_view {
                         scroll_to_bottom(sv);
@@ -124,7 +125,7 @@ define_class!(
                 }
 
                 // Escape: scroll to top
-                key if key == "\u{1B}" => {
+                "\u{1B}" => {
                     if let Some(sv) = &scroll_view {
                         scroll_to_top(sv);
                     }
@@ -139,12 +140,17 @@ define_class!(
 
                 // gg would require tracking previous key, skip for now
                 // Tab/Shift+Tab for heading navigation
-                key if key == "\t" => {
+                "\t" => {
                     if has_shift {
                         crate::jump_to_previous_heading();
                     } else {
                         crate::jump_to_next_heading();
                     }
+                }
+
+                // Cmd+T: cycle colour mode
+                "t" if has_cmd => {
+                    crate::cycle_colour_mode();
                 }
 
                 // Pass unhandled keys to super

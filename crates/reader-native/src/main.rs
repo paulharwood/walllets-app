@@ -3,9 +3,12 @@
 //! Uses NSWindow + NSTextView for document rendering with full native text
 //! layout, accessibility, and scroll physics.
 
+mod colour;
 mod document_renderer;
 mod keyboard;
 mod protocols;
+
+pub(crate) use colour::{ColourMode, ColourPalette};
 
 use std::cell::RefCell;
 use std::sync::mpsc;
@@ -15,7 +18,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSColor, NSScrollView, NSTextView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSScrollView, NSTextView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 
 use crate::keyboard::ReaderTextView;
@@ -63,6 +66,10 @@ thread_local! {
     static HEADINGS: RefCell<Vec<document_renderer::HeadingPosition>> = const { RefCell::new(Vec::new()) };
     /// Current focused heading index (for H/L navigation).
     static FOCUSED_HEADING: RefCell<Option<usize>> = const { RefCell::new(None) };
+    /// Current colour mode.
+    static COLOUR_MODE: RefCell<ColourMode> = const { RefCell::new(ColourMode::Light) };
+    /// Current document (for re-rendering on mode change).
+    static CURRENT_DOCUMENT: RefCell<Option<wallets_core::Document>> = const { RefCell::new(None) };
 }
 
 // Store registered CGFonts for direct CTFont creation
@@ -243,7 +250,7 @@ fn update_text_container_width() {
             let content_width = window.contentView().map(|v| v.frame().size.width).unwrap_or(800.0);
             // Available width = content width - 2 * inset
             let available = content_width - (TEXT_INSET * 2.0);
-            let text_width = available.min(MAX_CONTENT_WIDTH).max(200.0);
+            let text_width = available.clamp(200.0, MAX_CONTENT_WIDTH);
 
             TEXT_VIEW.with(|tv| {
                 if let Some(text_view) = tv.borrow().as_ref() {
@@ -290,8 +297,9 @@ fn create_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     window.setTitle(&ns_title);
     window.setMinSize(NSSize::new(400.0, 300.0));
 
-    // Set background color (warm light)
-    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.99, 0.988, 0.975, 1.0);
+    // Set background color from current colour mode
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    let bg_color = palette.background_color();
     window.setBackgroundColor(Some(&bg_color));
 
     // SAFETY: We manage the window ourselves
@@ -311,7 +319,9 @@ fn create_scroll_view(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSScroll
     scroll_view.setHasHorizontalScroller(false);
     scroll_view.setAutohidesScrollers(true);
 
-    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.99, 0.988, 0.975, 1.0);
+    // Set background color from current colour mode
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    let bg_color = palette.background_color();
     scroll_view.setBackgroundColor(&bg_color);
 
     scroll_view
@@ -335,7 +345,9 @@ fn create_text_view(scroll_view: &NSScrollView, mtm: MainThreadMarker) -> Retain
     text_view.setSelectable(true);
     text_view.setRichText(true);
 
-    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.99, 0.988, 0.975, 1.0);
+    // Set background color from current colour mode
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    let bg_color = palette.background_color();
     text_view.setBackgroundColor(&bg_color);
 
     // Margins (Tufte style: generous left/right, comfortable top)
@@ -380,38 +392,9 @@ fn create_text_view(scroll_view: &NSScrollView, mtm: MainThreadMarker) -> Retain
 }
 
 /// Configure link text attributes to use our custom colors instead of system blue
-fn configure_link_appearance(text_view: &NSTextView) {
-    // Link color: slightly lighter than body text
-    let link_color = NSColor::colorWithSRGBRed_green_blue_alpha(0.35, 0.35, 0.35, 1.0);
-    let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
-
-    unsafe {
-        // Create a mutable dictionary for link attributes
-        let dict: *mut objc2::runtime::AnyObject = objc2::msg_send![
-            objc2::class!(NSMutableDictionary),
-            new
-        ];
-
-        // Set foreground color
-        let _: () = objc2::msg_send![
-            dict,
-            setObject: &*link_color,
-            forKey: objc2_app_kit::NSForegroundColorAttributeName
-        ];
-
-        // Set underline style
-        let _: () = objc2::msg_send![
-            dict,
-            setObject: &*underline_style,
-            forKey: objc2_app_kit::NSUnderlineStyleAttributeName
-        ];
-
-        // Apply to text view
-        let _: () = objc2::msg_send![
-            text_view,
-            setLinkTextAttributes: dict
-        ];
-    }
+fn configure_link_appearance(text_view: &ReaderTextView) {
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    configure_link_appearance_with_palette(text_view, &palette);
 }
 
 // ---------------------------------------------------------------------------
@@ -485,11 +468,105 @@ pub(crate) fn jump_to_previous_heading() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Colour Mode
+// ---------------------------------------------------------------------------
+
+/// Cycle to the next colour mode and re-render the document.
+pub(crate) fn cycle_colour_mode() {
+    // Get the new mode
+    let new_mode = COLOUR_MODE.with(|m| {
+        let mut mode = m.borrow_mut();
+        *mode = mode.next();
+        *mode
+    });
+
+    eprintln!("Colour mode: {}", new_mode.name());
+
+    // Apply the new mode to window/views
+    apply_colour_mode(new_mode);
+
+    // Re-render the document with new colours
+    // Clone the document first to release the borrow before calling display_document
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+/// Apply the colour mode to window, scroll view, and text view backgrounds.
+fn apply_colour_mode(mode: ColourMode) {
+    let palette = mode.palette();
+    let bg_color = palette.background_color();
+
+    // Update window background
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            window.setBackgroundColor(Some(&bg_color));
+
+            // Update scroll view background
+            if let Some(content_view) = window.contentView() {
+                // The content view should be the scroll view
+                if let Some(scroll_view) = content_view.downcast_ref::<NSScrollView>() {
+                    scroll_view.setBackgroundColor(&bg_color);
+                }
+            }
+        }
+    });
+
+    // Update text view background
+    TEXT_VIEW.with(|tv| {
+        if let Some(text_view) = tv.borrow().as_ref() {
+            text_view.setBackgroundColor(&bg_color);
+
+            // Update link appearance for new palette
+            configure_link_appearance_with_palette(text_view, &palette);
+        }
+    });
+}
+
+/// Configure link text attributes with the given palette
+fn configure_link_appearance_with_palette(text_view: &ReaderTextView, palette: &ColourPalette) {
+    let link_color = palette.link_color();
+    let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
+
+    unsafe {
+        let dict: *mut objc2::runtime::AnyObject = objc2::msg_send![
+            objc2::class!(NSMutableDictionary),
+            new
+        ];
+
+        let _: () = objc2::msg_send![
+            dict,
+            setObject: &*link_color,
+            forKey: objc2_app_kit::NSForegroundColorAttributeName
+        ];
+
+        let _: () = objc2::msg_send![
+            dict,
+            setObject: &*underline_style,
+            forKey: objc2_app_kit::NSUnderlineStyleAttributeName
+        ];
+
+        let _: () = objc2::msg_send![
+            text_view,
+            setLinkTextAttributes: dict
+        ];
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Document Display
 // ---------------------------------------------------------------------------
 
 fn display_document(doc: &Document) {
     let mtm = MainThreadMarker::new().expect("must be on main thread");
+
+    // Store document for re-rendering on colour mode change
+    CURRENT_DOCUMENT.with(|d| *d.borrow_mut() = Some(doc.clone()));
+
+    // Set the palette before rendering
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    document_renderer::set_palette(palette);
 
     TEXT_VIEW.with(|tv| {
         if let Some(text_view) = tv.borrow().as_ref() {

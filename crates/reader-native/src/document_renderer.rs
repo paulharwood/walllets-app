@@ -3,13 +3,15 @@
 //! Uses Tufte-inspired typography:
 //! - Georgia for body text, Georgia Bold for headings
 //! - Generous line spacing (1.55x font size)
-//! - Restrained color palette
+//! - Colour palette from ColourMode
 
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSColor, NSFont, NSMutableParagraphStyle};
 use objc2_foundation::{ns_string, NSMutableAttributedString, NSString};
 use wallets_core::{Block, Document, Inline};
+
+use crate::ColourPalette;
 
 // ---------------------------------------------------------------------------
 // Heading tracking for keyboard navigation
@@ -78,38 +80,64 @@ const BLOCK_SPACING: f64 = 22.0;
 const HEADING_SPACE_ABOVE: f64 = 28.0;
 
 // ---------------------------------------------------------------------------
-// Colors (warm, restrained palette)
-// Adjusted for CoreText's unhinted rendering - slightly lighter to compensate
-// for the perceived weight added by anti-aliasing fringe pixels.
+// Current palette (from colour mode)
 // ---------------------------------------------------------------------------
 
-/// Body text - lighter gray to compensate for CoreText's heavier rendering
-/// Original was 0.133, bumped to ~0.22 for visual equivalence
-const COLOR_BODY: [f64; 3] = [0.22, 0.22, 0.22];
+use std::cell::RefCell;
 
-/// Headings - dark gray instead of true black (less heavy with AA fringe)
-const COLOR_HEADING: [f64; 3] = [0.12, 0.12, 0.12];
+thread_local! {
+    static CURRENT_PALETTE: RefCell<ColourPalette> = RefCell::new(ColourPalette::light());
+}
 
-/// Subtitle - medium gray (adjusted for CoreText)
-const COLOR_SUBTITLE: [f64; 3] = [0.40, 0.40, 0.40];
+/// Set the current colour palette for rendering.
+pub(crate) fn set_palette(palette: ColourPalette) {
+    CURRENT_PALETTE.with(|p| *p.borrow_mut() = palette);
+}
 
-/// Byline/captions - lighter gray
-const COLOR_SECONDARY: [f64; 3] = [0.50, 0.50, 0.50];
+/// Get the current body text color.
+fn color_body() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().body)
+}
 
-/// Links - slightly lighter than body text
-const COLOR_LINK: [f64; 3] = [0.35, 0.35, 0.35];
+/// Get the current heading color.
+fn color_heading() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().heading)
+}
 
-/// Blockquote bar
-const COLOR_QUOTE_BAR: [f64; 3] = [0.7, 0.7, 0.7];
+/// Get the current subtitle color.
+fn color_subtitle() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().subtitle)
+}
 
-/// Thematic break
-const COLOR_RULE: [f64; 3] = [0.8, 0.8, 0.8];
+/// Get the current secondary color.
+fn color_secondary() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().secondary)
+}
 
-/// Code background
-const COLOR_CODE_BG: [f64; 3] = [0.96, 0.96, 0.94];
+/// Get the current link color.
+fn color_link() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().link)
+}
 
-/// Code text
-const COLOR_CODE: [f64; 3] = [0.2, 0.2, 0.2];
+/// Get the current code color.
+fn color_code() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().code)
+}
+
+/// Get the current code background color.
+fn color_code_bg() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().code_bg)
+}
+
+/// Get the current quote bar color.
+fn color_quote_bar() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().quote_bar)
+}
+
+/// Get the current rule color.
+fn color_rule() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().rule)
+}
 
 // ---------------------------------------------------------------------------
 // Render document
@@ -122,7 +150,7 @@ pub(crate) fn render_document(doc: &Document, _mtm: MainThreadMarker) -> RenderR
 
     // Title (uses Georgia, not ET Book - matches original)
     if !doc.title.is_empty() {
-        append_title(&attributed, &doc.title, TITLE_SIZE, TITLE_LINE_HEIGHT, COLOR_HEADING);
+        append_title(&attributed, &doc.title, TITLE_SIZE, TITLE_LINE_HEIGHT, color_heading());
         append_newline(&attributed);  // End title line
         append_spacing(&attributed, TITLE_SIZE);  // 1em bottom margin
     }
@@ -135,7 +163,7 @@ pub(crate) fn render_document(doc: &Document, _mtm: MainThreadMarker) -> RenderR
             SUBTITLE_SIZE,
             SUBTITLE_LINE_HEIGHT,
             FontStyle::Regular,
-            COLOR_SUBTITLE,
+            color_subtitle(),
         );
         append_spacing(&attributed, BLOCK_SPACING * 1.2);
     }
@@ -160,7 +188,7 @@ pub(crate) fn render_document(doc: &Document, _mtm: MainThreadMarker) -> RenderR
                 BYLINE_SIZE,
                 BYLINE_LINE_HEIGHT,
                 FontStyle::SmallCaps,
-                COLOR_SECONDARY,
+                color_secondary(),
             );
             append_spacing(&attributed, BLOCK_SPACING * 2.0);  // more space before body content
         }
@@ -200,7 +228,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
                 _ => (H4_SIZE, H4_LINE_HEIGHT, FontStyle::Bold),
             };
             let plain = inlines_to_plain_text(text);
-            append_styled(attributed, &plain, size, line_height, style, COLOR_HEADING);
+            append_styled(attributed, &plain, size, line_height, style, color_heading());
             append_newline(attributed);  // End heading line
 
             // 1em bottom margin for all headings
@@ -215,7 +243,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
 
         Block::UnorderedList(items) => {
             for item in items {
-                append_styled(attributed, "•  ", BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Regular, COLOR_BODY);
+                append_styled(attributed, "•  ", BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Regular, color_body());
                 for content_block in &item.content {
                     if let Block::Paragraph(inlines) = content_block {
                         render_inlines(attributed, inlines);
@@ -235,7 +263,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
                     BODY_SIZE,
                     BODY_LINE_HEIGHT,
                     FontStyle::Regular,
-                    COLOR_BODY,
+                    color_body(),
                 );
                 for content_block in &item.content {
                     if let Block::Paragraph(inlines) = content_block {
@@ -253,7 +281,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
         }
 
         Block::BlockQuote(blocks) => {
-            append_styled(attributed, "│  ", BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Regular, COLOR_QUOTE_BAR);
+            append_styled(attributed, "│  ", BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Regular, color_quote_bar());
             for inner in blocks {
                 if let Block::Paragraph(inlines) = inner {
                     render_inlines_italic(attributed, inlines);
@@ -269,7 +297,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
                 CAPTION_SIZE,
                 CAPTION_LINE_HEIGHT,
                 FontStyle::Italic,
-                COLOR_SECONDARY,
+                color_secondary(),
             );
             append_spacing(attributed, BLOCK_SPACING);
         }
@@ -281,7 +309,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
                 CAPTION_SIZE,
                 CAPTION_LINE_HEIGHT,
                 FontStyle::Italic,
-                COLOR_SECONDARY,
+                color_secondary(),
             );
             append_newline(attributed);
             let caption_text = inlines_to_plain_text(caption);
@@ -291,7 +319,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
                 CAPTION_SIZE,
                 CAPTION_LINE_HEIGHT,
                 FontStyle::Regular,
-                COLOR_SECONDARY,
+                color_secondary(),
             );
             append_spacing(attributed, BLOCK_SPACING);
         }
@@ -303,7 +331,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
                 CAPTION_SIZE,
                 CAPTION_LINE_HEIGHT,
                 FontStyle::Italic,
-                COLOR_SECONDARY,
+                color_secondary(),
             );
             append_spacing(attributed, BLOCK_SPACING);
         }
@@ -315,7 +343,7 @@ fn render_block(attributed: &NSMutableAttributedString, block: &Block, headings:
                 CAPTION_SIZE,
                 CAPTION_LINE_HEIGHT,
                 FontStyle::Regular,
-                COLOR_RULE,
+                color_rule(),
             );
             append_spacing(attributed, BLOCK_SPACING);
         }
@@ -332,11 +360,11 @@ fn render_inlines_italic(attributed: &NSMutableAttributedString, inlines: &[Inli
     for inline in inlines {
         match inline {
             Inline::Text(text) => {
-                append_styled(attributed, text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Italic, COLOR_BODY);
+                append_styled(attributed, text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Italic, color_body());
             }
             Inline::Strong(children) => {
                 let text = inlines_to_plain_text(children);
-                append_styled(attributed, &text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::BoldItalic, COLOR_BODY);
+                append_styled(attributed, &text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::BoldItalic, color_body());
             }
             _ => render_inline(attributed, inline),
         }
@@ -346,30 +374,30 @@ fn render_inlines_italic(attributed: &NSMutableAttributedString, inlines: &[Inli
 fn render_inline(attributed: &NSMutableAttributedString, inline: &Inline) {
     match inline {
         Inline::Text(text) => {
-            append_styled(attributed, text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Regular, COLOR_BODY);
+            append_styled(attributed, text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Regular, color_body());
         }
         Inline::Strong(children) => {
             let text = inlines_to_plain_text(children);
-            append_styled(attributed, &text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Bold, COLOR_BODY);
+            append_styled(attributed, &text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Bold, color_body());
         }
         Inline::Emphasis(children) => {
             let text = inlines_to_plain_text(children);
-            append_styled(attributed, &text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Italic, COLOR_BODY);
+            append_styled(attributed, &text, BODY_SIZE, BODY_LINE_HEIGHT, FontStyle::Italic, color_body());
         }
         Inline::Link { content, url } => {
             let text = inlines_to_plain_text(content);
-            append_link(attributed, &text, url, BODY_SIZE, BODY_LINE_HEIGHT, COLOR_LINK);
+            append_link(attributed, &text, url, BODY_SIZE, BODY_LINE_HEIGHT, color_link());
         }
         Inline::Code(text) => {
             append_code_inline(attributed, text);
         }
         Inline::Superscript(children) => {
             let text = inlines_to_plain_text(children);
-            append_styled(attributed, &text, BYLINE_SIZE, BYLINE_LINE_HEIGHT, FontStyle::Regular, COLOR_SECONDARY);
+            append_styled(attributed, &text, BYLINE_SIZE, BYLINE_LINE_HEIGHT, FontStyle::Regular, color_secondary());
         }
         Inline::Subscript(children) => {
             let text = inlines_to_plain_text(children);
-            append_styled(attributed, &text, BYLINE_SIZE, BYLINE_LINE_HEIGHT, FontStyle::Regular, COLOR_SECONDARY);
+            append_styled(attributed, &text, BYLINE_SIZE, BYLINE_LINE_HEIGHT, FontStyle::Regular, color_secondary());
         }
     }
 }
@@ -730,8 +758,10 @@ fn append_code_inline(attributed: &NSMutableAttributedString, text: &str) {
             NSFont::monospacedSystemFontOfSize_weight(CODE_SIZE, objc2_app_kit::NSFontWeightRegular)
         });
 
-    let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(COLOR_CODE[0], COLOR_CODE[1], COLOR_CODE[2], 1.0);
-    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(COLOR_CODE_BG[0], COLOR_CODE_BG[1], COLOR_CODE_BG[2], 1.0);
+    let code_color = color_code();
+    let code_bg = color_code_bg();
+    let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(code_color[0], code_color[1], code_color[2], 1.0);
+    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(code_bg[0], code_bg[1], code_bg[2], 1.0);
 
     let segment = NSMutableAttributedString::new();
     segment.replaceCharactersInRange_withString(
@@ -770,8 +800,10 @@ fn append_code_block(attributed: &NSMutableAttributedString, code: &str) {
             NSFont::monospacedSystemFontOfSize_weight(CODE_SIZE, objc2_app_kit::NSFontWeightRegular)
         });
 
-    let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(COLOR_CODE[0], COLOR_CODE[1], COLOR_CODE[2], 1.0);
-    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(COLOR_CODE_BG[0], COLOR_CODE_BG[1], COLOR_CODE_BG[2], 1.0);
+    let code_color = color_code();
+    let code_bg = color_code_bg();
+    let ns_color = NSColor::colorWithSRGBRed_green_blue_alpha(code_color[0], code_color[1], code_color[2], 1.0);
+    let bg_color = NSColor::colorWithSRGBRed_green_blue_alpha(code_bg[0], code_bg[1], code_bg[2], 1.0);
 
     // Paragraph style for code blocks
     let para_style = NSMutableParagraphStyle::new();
