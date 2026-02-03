@@ -1,6 +1,6 @@
 # Wallets Reader — Development Plan
 
-> Version 0.1 — 2 February 2026
+> Version 0.2 — 3 February 2026
 
 ## Architecture Layers
 
@@ -8,7 +8,7 @@ The system is built from four architectural layers. Every deliverable belongs to
 
 | Layer | Responsibility |
 |-------|---------------|
-| **View** | Rendering surface. Owns the window, GPU pipeline, text layout, accessibility tree, audio output. Exposes tools to protocols. Does not know where content comes from. |
+| **View** | Rendering surface. Owns the window, native text layout, accessibility, audio output. Uses platform-native text views (NSTextView on macOS) for correct accessibility and typography. Exposes tools to protocols. Does not know where content comes from. |
 | **Document** | The interchange format. Structured types (`Block`, `Document`, `Byline`, etc.) and the traits (`ViewToolkit`, `Protocol`) that bind View and Protocol together. |
 | **Userland** | The user's interface to the protocol layer. Status bar, URL entry, feedback to agents, View Source, View Transforms. |
 | **Protocol** | Anything that produces a Document by calling ViewToolkit methods. Can be a script, an AI agent, a blockchain reader. Identified by URI scheme. |
@@ -29,7 +29,7 @@ The system is built from four architectural layers. Every deliverable belongs to
 
 ## Phase 0 — Foundation: The Wikipedia Reader
 
-Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, and render it beautifully in a GPU-accelerated window with full keyboard navigation and accessibility.
+Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, and render it beautifully with full keyboard navigation and native accessibility. The View layer uses platform-native text rendering for correct typography and seamless VoiceOver integration.
 
 | ID | Deliverable | Layer | Status |
 |----|-------------|-------|--------|
@@ -37,9 +37,9 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.2 | ViewToolkit + Protocol traits | Document | Done |
 | 0.3 | Structured document model types (`Block`, `Document`, `Byline`, `TocEntry`, `Reference`) | Document | Done |
 | 0.4 | HelloProtocol (`hello://`) | Protocol: Hello | Done |
-| 0.5 | GPU rendering surface (wgpu + winit) | View | Done |
-| 0.6 | Basic text rendering (cosmic-text + glyphon) | View | Done |
-| 0.7 | Document layout engine — map `Block` variants to positioned regions | View | Done |
+| 0.5 | ~~GPU rendering surface (wgpu + winit)~~ | View | Superseded by 0.25 |
+| 0.6 | ~~Basic text rendering (cosmic-text + glyphon)~~ | View | Superseded by 0.25 |
+| 0.7 | ~~Document layout engine — map `Block` variants to positioned regions~~ | View | Superseded by 0.25 |
 | 0.8 | HTTP fetching (reqwest + rustls) | Protocol: Web | Done |
 | 0.9 | HTML parsing (html5ever) — DOM tree from raw HTML | Protocol: Web | Done |
 | 0.10 | Wikipedia extraction — first ETL ruleset for the Web protocol | Protocol: Web | Done |
@@ -47,7 +47,7 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.12 | Keyboard navigation — scroll, section jump, focus management | View | Done |
 | 0.13 | Dark / light / high-contrast colour modes | View | Done |
 | 0.14 | Font scaling (14px–72px) with proportional layout reflow | View | Done |
-| 0.15 | AccessKit integration — Block to accessibility role mapping | View | Done |
+| 0.15 | ~~AccessKit integration — Block to accessibility role mapping~~ | View | Superseded by 0.25 (native a11y) |
 | 0.16 | Status line + URL bar | Userland | Done |
 | 0.17 | Protocol status codes — universal status model for all protocols | Document + Protocol | Done |
 | 0.18 | Move status bar to bottom of viewport | View | Done |
@@ -57,6 +57,29 @@ Goal: fetch a Wikipedia page over HTTPS, extract it into a structured Document, 
 | 0.22 | DPI bug fix — ScaleFactorChanged defers to Resized for rebuild | View | Done |
 | 0.23 | Phosphor Light icon font, external link icons, macOS titlebar removal + fade, code block separators | View | Done |
 | 0.24 | Split status bar (URL left, info right), loading animation + progress bar, Cmd+L copy URL | Userland + View | Done |
+
+### Phase 0b — Native View Migration
+
+**Architectural pivot**: The wgpu + glyphon renderer (0.5–0.7) is deprecated in favour of native macOS text rendering via AppKit. This decision is driven by accessibility:
+
+- **NSTextView provides VoiceOver support for free** — no AccessKit mapping required
+- **Native text selection, copy, and services** — system-level integration
+- **CoreText renders with proper font hinting** — matches every other Mac app
+- **Native scroll physics and momentum** — users expect this behaviour
+- **Reduced maintenance surface** — we render documents, not graphics engines
+
+The GPU renderer served its purpose as a proof of concept. Production quality requires native platform integration. Cross-platform support (Phase 5) will use platform-native text views on each OS.
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 0.25 | Native macOS View — NSWindow + NSTextView + NSScrollView | View | In Progress |
+| 0.26 | Port keyboard navigation — J/K scroll, H/L headings, Escape, Space/Shift+Space | View | |
+| 0.27 | Port colour modes — light/dark/high-contrast via NSAppearance | View | |
+| 0.28 | Port font scaling — Cmd+Plus/Minus with persistent preference | View | |
+| 0.29 | Port status bar — bottom bar with URL, status, and loading indicator | Userland | |
+| 0.30 | Port navigation — back/forward history, Cmd+[ and Cmd+] | Userland | |
+| 0.31 | Port drawer — hamburger menu with Bookmarks/History/Settings tabs | Userland | |
+| 0.32 | Retire wgpu renderer — remove `crates/reader`, rename `reader-native` to `reader` | — | |
 
 ---
 
@@ -136,12 +159,12 @@ Goal: purchasable typographic systems. UX Packs contain fonts, rules, palettes, 
 
 ## Phase 5 — Polish + Multi-platform + Security
 
-Goal: production hardening. Cross-platform GPU paths, accessibility audit, wallet security audit, i18n.
+Goal: production hardening. Native text views per platform, accessibility audit, wallet security audit, i18n.
 
 | ID | Deliverable | Layer | Status |
 |----|-------------|-------|--------|
-| 5.1 | Cross-platform builds (macOS, Linux, Windows) | View | |
-| 5.2 | Accessibility audit — WCAG AAA verification | View | |
+| 5.1 | Cross-platform builds — native text views per OS (NSTextView, GTK TextView, RichEdit) | View | |
+| 5.2 | Accessibility audit — WCAG AAA verification (native a11y simplifies this) | View | |
 | 5.3 | Security audit — wallet daemon hardening | Protocol: Nano | |
 | 5.4 | i18n + RTL text + bidi layout | View + Document | |
 | 5.5 | Bug bounty programme | — | |
