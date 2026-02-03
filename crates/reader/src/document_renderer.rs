@@ -772,8 +772,9 @@ fn append_link(
         );
 
         // Add underline (only for the text part, not the icon)
-        let text_len = text.len();
-        let text_range = objc2_foundation::NSRange::new(0, text_len);
+        // Use NSString length (UTF-16 code units), not Rust str len (UTF-8 bytes)
+        let text_ns = NSString::from_str(text);
+        let text_range = objc2_foundation::NSRange::new(0, text_ns.length());
         let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
         segment.addAttribute_value_range(
             objc2_app_kit::NSUnderlineStyleAttributeName,

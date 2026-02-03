@@ -20,7 +20,7 @@
 //! - External links open in the default browser
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSScrollView, NSTextView, NSWorkspace};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSString, NSURL};
@@ -210,9 +210,9 @@ define_class!(
             true
         }
 
-        /// Handle link clicks. Return true if we handled it, false for default behavior.
+        /// Handle link clicks. This is called when user clicks a link in the text view.
         #[unsafe(method(clickedOnLink:atIndex:))]
-        fn clickedOnLink(&self, link: &AnyObject, _char_index: usize) -> Bool {
+        fn clickedOnLink(&self, link: &AnyObject, _char_index: usize) {
             // The link parameter is typically an NSURL
             // Try to get its absoluteString
             let url_string: Option<Retained<NSString>> =
@@ -226,13 +226,11 @@ define_class!(
                     // Convert to full Wikipedia URL
                     let full_url = format!("https://en.wikipedia.org{}", url_str);
                     crate::navigate_to(&full_url);
-                    return Bool::YES;
                 } else if url_str.starts_with("https://en.wikipedia.org/wiki/")
                     || url_str.starts_with("https://wikipedia.org/wiki/")
                 {
                     // Already a full Wikipedia URL, navigate within app
                     crate::navigate_to(&url_str);
-                    return Bool::YES;
                 } else {
                     // External link - open in default browser
                     let workspace = NSWorkspace::sharedWorkspace();
@@ -242,12 +240,8 @@ define_class!(
                             let _: () = msg_send![&workspace, openURL: &*url];
                         }
                     }
-                    return Bool::YES;
                 }
             }
-
-            // Let default behavior handle it
-            Bool::NO
         }
     }
 );
