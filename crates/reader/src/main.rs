@@ -796,7 +796,6 @@ fn create_drawer_view(mtm: MainThreadMarker) -> Retained<NSView> {
 
 /// Navigate to a URL, adding it to history.
 /// If we're not at the end of history, truncate forward history.
-#[allow(dead_code)]  // Will be used when link clicking is implemented
 pub(crate) fn navigate_to(url: &str) {
     HISTORY.with(|h| {
         let mut history = h.borrow_mut();

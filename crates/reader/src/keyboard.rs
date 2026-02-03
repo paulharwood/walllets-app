@@ -14,11 +14,16 @@
 //! - Cmd+]: navigate forward in history
 //! - Cmd+B: toggle drawer (bookmarks/history/settings)
 //! - Escape: close drawer (if open)
+//!
+//! Also handles link clicks:
+//! - Wikipedia internal links (/wiki/...) navigate within the app
+//! - External links open in the default browser
 
 use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSScrollView, NSTextView};
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect};
+use objc2_app_kit::{NSScrollView, NSTextView, NSWorkspace};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSString, NSURL};
 
 /// Scroll amount for single-line scroll (J/K, arrows)
 const SCROLL_LINE: f64 = 40.0;
@@ -203,6 +208,46 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn acceptsFirstResponder(&self) -> bool {
             true
+        }
+
+        /// Handle link clicks. Return true if we handled it, false for default behavior.
+        #[unsafe(method(clickedOnLink:atIndex:))]
+        fn clickedOnLink(&self, link: &AnyObject, _char_index: usize) -> Bool {
+            // The link parameter is typically an NSURL
+            // Try to get its absoluteString
+            let url_string: Option<Retained<NSString>> =
+                unsafe { msg_send![link, absoluteString] };
+
+            if let Some(url_string) = url_string {
+                let url_str = url_string.to_string();
+
+                // Check if this is a Wikipedia internal link
+                if url_str.starts_with("/wiki/") {
+                    // Convert to full Wikipedia URL
+                    let full_url = format!("https://en.wikipedia.org{}", url_str);
+                    crate::navigate_to(&full_url);
+                    return Bool::YES;
+                } else if url_str.starts_with("https://en.wikipedia.org/wiki/")
+                    || url_str.starts_with("https://wikipedia.org/wiki/")
+                {
+                    // Already a full Wikipedia URL, navigate within app
+                    crate::navigate_to(&url_str);
+                    return Bool::YES;
+                } else {
+                    // External link - open in default browser
+                    let workspace = NSWorkspace::sharedWorkspace();
+                    let ns_url_str = NSString::from_str(&url_str);
+                    if let Some(url) = NSURL::URLWithString(&ns_url_str) {
+                        unsafe {
+                            let _: () = msg_send![&workspace, openURL: &*url];
+                        }
+                    }
+                    return Bool::YES;
+                }
+            }
+
+            // Let default behavior handle it
+            Bool::NO
         }
     }
 );
