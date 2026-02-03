@@ -7,6 +7,9 @@
 //! - Home/End or gg/G: jump to top/bottom
 //! - Escape: scroll to top
 //! - Cmd+T: cycle colour mode (Light → Dark → High Contrast)
+//! - Cmd++/Cmd+=: increase font size (up to 200%)
+//! - Cmd+-: decrease font size (down to 50%)
+//! - Cmd+0: reset font size to 100%
 
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -151,6 +154,21 @@ define_class!(
                 // Cmd+T: cycle colour mode
                 "t" if has_cmd => {
                     crate::cycle_colour_mode();
+                }
+
+                // Cmd++/Cmd+=: increase font scale
+                "+" | "=" if has_cmd => {
+                    crate::increase_font_scale();
+                }
+
+                // Cmd+-: decrease font scale
+                "-" if has_cmd => {
+                    crate::decrease_font_scale();
+                }
+
+                // Cmd+0: reset font scale to 100%
+                "0" if has_cmd => {
+                    crate::reset_font_scale();
                 }
 
                 // Pass unhandled keys to super

@@ -75,7 +75,7 @@ The GPU renderer served its purpose as a proof of concept. Production quality re
 | 0.25 | Native macOS View — NSWindow + NSTextView + NSScrollView | View | In Progress |
 | 0.26 | Port keyboard navigation — J/K scroll, H/L headings, Escape, Space/Shift+Space | View | Done |
 | 0.27 | Port colour modes — light/dark/high-contrast via NSAppearance | View | Done |
-| 0.28 | Port font scaling — Cmd+Plus/Minus with persistent preference | View | |
+| 0.28 | Port font scaling — Cmd+Plus/Minus with persistent preference | View | Done |
 | 0.29 | Port status bar — bottom bar with URL, status, and loading indicator | Userland | |
 | 0.30 | Port navigation — back/forward history, Cmd+[ and Cmd+] | Userland | |
 | 0.31 | Port drawer — hamburger menu with Bookmarks/History/Settings tabs | Userland | |

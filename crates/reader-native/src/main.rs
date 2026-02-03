@@ -468,6 +468,55 @@ pub(crate) fn jump_to_previous_heading() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Font Scaling
+// ---------------------------------------------------------------------------
+
+/// Increase font scale by one step and re-render the document.
+pub(crate) fn increase_font_scale() {
+    let current = document_renderer::font_scale();
+    let new_scale = current + document_renderer::FONT_SCALE_STEP;
+    document_renderer::set_font_scale(new_scale);
+
+    let actual = document_renderer::font_scale();
+    eprintln!("Font scale: {:.0}%", actual * 100.0);
+
+    // Re-render the document with new scale
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+/// Decrease font scale by one step and re-render the document.
+pub(crate) fn decrease_font_scale() {
+    let current = document_renderer::font_scale();
+    let new_scale = current - document_renderer::FONT_SCALE_STEP;
+    document_renderer::set_font_scale(new_scale);
+
+    let actual = document_renderer::font_scale();
+    eprintln!("Font scale: {:.0}%", actual * 100.0);
+
+    // Re-render the document with new scale
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+/// Reset font scale to 100% and re-render the document.
+pub(crate) fn reset_font_scale() {
+    document_renderer::set_font_scale(1.0);
+
+    eprintln!("Font scale: 100%");
+
+    // Re-render the document with new scale
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Colour Mode
 // ---------------------------------------------------------------------------
 
