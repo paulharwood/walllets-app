@@ -80,11 +80,11 @@ The GPU renderer served its purpose as a proof of concept. Production quality re
 | 0.30 | Port navigation — back/forward history, Cmd+[ and Cmd+] | Userland | Done |
 | 0.31 | Port drawer — hamburger menu with Bookmarks/History/Settings tabs | Userland | Done |
 | 0.32 | Retire wgpu renderer — remove `crates/reader`, rename `reader-native` to `reader` | — | Done |
-| 0.33 | Link navigation — click Wikipedia links to navigate, external links to browser | View + Protocol | |
-| 0.34 | External link icon — visual indicator for links that leave the app | View | |
-| 0.35 | Remove title bar — borderless window with fade at top of text view | View | |
-| 0.36 | Animated scroll — smooth scrolling with easing for keyboard navigation | View | |
-| 0.37 | Drawer animation — view shrinks with rounded corners when drawer opens | View | |
+| 0.33 | Link navigation — click Wikipedia links to navigate, external links to browser | View + Protocol | Done |
+| 0.34 | External link icon — visual indicator for links that leave the app | View | Done |
+| 0.35 | Remove title bar — borderless window with fade at top of text view | View | Done |
+| 0.36 | Animated scroll — smooth scrolling with easing for keyboard navigation | View | Done |
+| 0.37 | Drawer animation — view shrinks with rounded corners when drawer opens | View | Done |
 
 ---
 
