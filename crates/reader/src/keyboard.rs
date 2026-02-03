@@ -15,15 +15,27 @@
 //! - Cmd+B: toggle drawer (bookmarks/history/settings)
 //! - Escape: close drawer (if open)
 //!
-//! Also handles link clicks:
+//! Also handles link clicks and hover effects:
 //! - Wikipedia internal links (/wiki/...) navigate within the app
 //! - External links open in the default browser
+//! - Links show underline on hover
+
+use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, AllocAnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSScrollView, NSTextView, NSWorkspace};
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSString, NSURL};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRange, NSRect, NSString, NSURL};
+
+// ---------------------------------------------------------------------------
+// Hover state tracking
+// ---------------------------------------------------------------------------
+
+/// Track the currently hovered link range for underline effect.
+thread_local! {
+    static HOVERED_LINK_RANGE: RefCell<Option<NSRange>> = const { RefCell::new(None) };
+}
 
 /// Scroll amount for single-line scroll (J/K, arrows)
 const SCROLL_LINE: f64 = 40.0;
@@ -210,6 +222,112 @@ define_class!(
             true
         }
 
+        /// Set up mouse tracking for the entire view.
+        #[unsafe(method(updateTrackingAreas))]
+        fn updateTrackingAreas(&self) {
+            // Call super first
+            unsafe {
+                let _: () = msg_send![super(self), updateTrackingAreas];
+            }
+
+            // Remove old tracking areas
+            let tracking_areas: Retained<objc2_foundation::NSArray<objc2_app_kit::NSTrackingArea>> =
+                unsafe { msg_send![self, trackingAreas] };
+            for i in 0..tracking_areas.len() {
+                let area = tracking_areas.objectAtIndex(i);
+                unsafe {
+                    let _: () = msg_send![self, removeTrackingArea: &*area];
+                }
+            }
+
+            // Add new tracking area covering entire bounds
+            let bounds = self.bounds();
+            let options = objc2_app_kit::NSTrackingAreaOptions::MouseMoved
+                | objc2_app_kit::NSTrackingAreaOptions::ActiveInKeyWindow
+                | objc2_app_kit::NSTrackingAreaOptions::InVisibleRect;
+
+            let tracking_area = unsafe {
+                objc2_app_kit::NSTrackingArea::initWithRect_options_owner_userInfo(
+                    objc2_app_kit::NSTrackingArea::alloc(),
+                    bounds,
+                    options,
+                    Some(self),
+                    None,
+                )
+            };
+
+            unsafe {
+                let _: () = msg_send![self, addTrackingArea: &*tracking_area];
+            }
+        }
+
+        /// Handle mouse movement to detect hovering over links.
+        #[unsafe(method(mouseMoved:))]
+        fn mouseMoved(&self, event: &objc2_app_kit::NSEvent) {
+            // Get mouse location in view coordinates
+            let window_point = event.locationInWindow();
+            let view_point: NSPoint = unsafe { msg_send![self, convertPoint: window_point, fromView: std::ptr::null::<objc2_app_kit::NSView>()] };
+
+            // Get character index at mouse position
+            let layout_manager = unsafe { self.layoutManager() };
+            let text_container = unsafe { self.textContainer() };
+
+            if let (Some(layout_manager), Some(text_container)) = (layout_manager, text_container) {
+                // Adjust point for text container inset
+                let inset = self.textContainerInset();
+                let container_point = NSPoint::new(view_point.x - inset.width, view_point.y - inset.height);
+
+                // Get character index at point
+                let char_index: usize = unsafe {
+                    msg_send![&layout_manager, characterIndexForPoint: container_point, inTextContainer: &*text_container, fractionOfDistanceBetweenInsertionPoints: std::ptr::null_mut::<f64>()]
+                };
+
+                // Check if there's a link at this index
+                let text_storage = unsafe { self.textStorage() };
+                if let Some(text_storage) = text_storage {
+                    let length = text_storage.length();
+                    if char_index < length {
+                        // Get link attribute at this index
+                        let mut effective_range = NSRange::new(0, 0);
+                        let link_attr: *mut AnyObject = unsafe {
+                            msg_send![&text_storage, attribute: objc2_app_kit::NSLinkAttributeName, atIndex: char_index, effectiveRange: &mut effective_range]
+                        };
+
+                        if !link_attr.is_null() {
+                            // Mouse is over a link - add underline if not already there
+                            let current_range = HOVERED_LINK_RANGE.with(|r| *r.borrow());
+                            if current_range != Some(effective_range) {
+                                // Remove old underline
+                                if let Some(old_range) = current_range {
+                                    remove_underline_from_range(&text_storage, old_range);
+                                }
+                                // Add new underline
+                                add_underline_to_range(&text_storage, effective_range);
+                                HOVERED_LINK_RANGE.with(|r| *r.borrow_mut() = Some(effective_range));
+                            }
+                        } else {
+                            // Mouse is not over a link - remove any existing underline
+                            let current_range = HOVERED_LINK_RANGE.with(|r| r.borrow_mut().take());
+                            if let Some(old_range) = current_range {
+                                remove_underline_from_range(&text_storage, old_range);
+                            }
+                        }
+                    } else {
+                        // Mouse is outside text - remove any existing underline
+                        let current_range = HOVERED_LINK_RANGE.with(|r| r.borrow_mut().take());
+                        if let Some(old_range) = current_range {
+                            remove_underline_from_range(&text_storage, old_range);
+                        }
+                    }
+                }
+            }
+
+            // Call super
+            unsafe {
+                let _: () = msg_send![super(self), mouseMoved: event];
+            }
+        }
+
         /// Handle link clicks. This is called when user clicks a link in the text view.
         #[unsafe(method(clickedOnLink:atIndex:))]
         fn clickedOnLink(&self, link: &AnyObject, _char_index: usize) {
@@ -237,7 +355,8 @@ define_class!(
                     let ns_url_str = NSString::from_str(&url_str);
                     if let Some(url) = NSURL::URLWithString(&ns_url_str) {
                         unsafe {
-                            let _: () = msg_send![&workspace, openURL: &*url];
+                            // openURL: returns BOOL
+                            let _: bool = msg_send![&workspace, openURL: &*url];
                         }
                     }
                 }
@@ -253,6 +372,34 @@ impl ReaderTextView {
             let obj: Retained<Self> = msg_send![mtm.alloc::<Self>(), initWithFrame: frame];
             obj
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hover underline helpers
+// ---------------------------------------------------------------------------
+
+/// Add underline to the specified range in the text storage.
+fn add_underline_to_range(text_storage: &objc2_app_kit::NSTextStorage, range: NSRange) {
+    let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
+    unsafe {
+        let _: () = msg_send![
+            text_storage,
+            addAttribute: objc2_app_kit::NSUnderlineStyleAttributeName,
+            value: &*underline_style,
+            range: range
+        ];
+    }
+}
+
+/// Remove underline from the specified range in the text storage.
+fn remove_underline_from_range(text_storage: &objc2_app_kit::NSTextStorage, range: NSRange) {
+    unsafe {
+        let _: () = msg_send![
+            text_storage,
+            removeAttribute: objc2_app_kit::NSUnderlineStyleAttributeName,
+            range: range
+        ];
     }
 }
 

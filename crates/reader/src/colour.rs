@@ -64,8 +64,10 @@ pub struct ColourPalette {
     pub heading: [f64; 3],
     /// Subtitle text colour.
     pub subtitle: [f64; 3],
-    /// Secondary text (byline, captions).
+    /// Secondary text (captions).
     pub secondary: [f64; 3],
+    /// Byline text colour (small caps, plush red).
+    pub byline: [f64; 3],
     /// Link text colour.
     pub link: [f64; 3],
     /// Code text colour.
@@ -87,7 +89,8 @@ impl ColourPalette {
             heading: [0.12, 0.12, 0.12],
             subtitle: [0.40, 0.40, 0.40],
             secondary: [0.50, 0.50, 0.50],
-            link: [0.35, 0.35, 0.35],
+            byline: [0.55, 0.18, 0.18],  // Plush red for small caps byline
+            link: [0.40, 0.25, 0.25],  // Subtle: near body color with hint of red
             code: [0.20, 0.20, 0.20],
             code_bg: [0.96, 0.96, 0.94],
             quote_bar: [0.70, 0.70, 0.70],
@@ -103,7 +106,8 @@ impl ColourPalette {
             heading: [1.0, 1.0, 1.0],
             subtitle: [0.70, 0.70, 0.70],
             secondary: [0.60, 0.60, 0.60],
-            link: [0.42, 0.71, 0.93], // Light blue for visibility
+            byline: [0.90, 0.55, 0.55],  // Plush red for small caps byline (lighter for dark mode)
+            link: [0.92, 0.82, 0.82],  // Subtle: near body color with hint of red
             code: [0.85, 0.85, 0.85],
             code_bg: [0.15, 0.15, 0.15],
             quote_bar: [0.40, 0.40, 0.40],
@@ -120,6 +124,7 @@ impl ColourPalette {
             heading: [1.0, 1.0, 0.0],       // Yellow headings
             subtitle: [1.0, 1.0, 1.0],
             secondary: [1.0, 1.0, 1.0],
+            byline: [1.0, 0.6, 0.6],        // Light red for byline
             link: [0.0, 1.0, 1.0],          // Cyan links
             code: [1.0, 1.0, 1.0],
             code_bg: [0.15, 0.15, 0.15],

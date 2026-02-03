@@ -37,47 +37,47 @@ pub struct RenderResult {
 
 
 // ---------------------------------------------------------------------------
-// Typography constants (Tufte style)
+// Typography constants (Tufte style) - all sizes at 90% for optimal rendering
 // ---------------------------------------------------------------------------
 
-/// Title: large, bold (slightly reduced for CoreText weight compensation)
-const TITLE_SIZE: f64 = 33.0;
-const TITLE_LINE_HEIGHT: f64 = 42.0;
+/// Title: large, bold
+const TITLE_SIZE: f64 = 30.0;
+const TITLE_LINE_HEIGHT: f64 = 38.0;
 
 /// Subtitle: medium, regular
-const SUBTITLE_SIZE: f64 = 21.0;
-const SUBTITLE_LINE_HEIGHT: f64 = 30.0;
+const SUBTITLE_SIZE: f64 = 19.0;
+const SUBTITLE_LINE_HEIGHT: f64 = 27.0;
 
 /// Byline: small, light
-const BYLINE_SIZE: f64 = 12.0;
-const BYLINE_LINE_HEIGHT: f64 = 20.0;
+const BYLINE_SIZE: f64 = 11.0;
+const BYLINE_LINE_HEIGHT: f64 = 18.0;
 
 /// Body text
-const BODY_SIZE: f64 = 21.0;
-const BODY_LINE_HEIGHT: f64 = 34.0;
+const BODY_SIZE: f64 = 19.0;
+const BODY_LINE_HEIGHT: f64 = 31.0;
 
-/// Heading sizes (slightly reduced)
-const H1_SIZE: f64 = 29.0;
-const H1_LINE_HEIGHT: f64 = 40.0;
-const H2_SIZE: f64 = 25.0;
-const H2_LINE_HEIGHT: f64 = 36.0;
-const H3_SIZE: f64 = 22.0;
-const H3_LINE_HEIGHT: f64 = 32.0;  // H3 uses italic, same line height as body
-const H4_SIZE: f64 = 21.0;
-const H4_LINE_HEIGHT: f64 = 34.0;
+/// Heading sizes
+const H1_SIZE: f64 = 26.0;
+const H1_LINE_HEIGHT: f64 = 36.0;
+const H2_SIZE: f64 = 23.0;
+const H2_LINE_HEIGHT: f64 = 32.0;
+const H3_SIZE: f64 = 20.0;
+const H3_LINE_HEIGHT: f64 = 29.0;
+const H4_SIZE: f64 = 19.0;
+const H4_LINE_HEIGHT: f64 = 31.0;
 
 /// Code
-const CODE_SIZE: f64 = 16.5;
+const CODE_SIZE: f64 = 15.0;
 
 /// Captions and placeholders
-const CAPTION_SIZE: f64 = 15.0;
-const CAPTION_LINE_HEIGHT: f64 = 22.0;
+const CAPTION_SIZE: f64 = 13.5;
+const CAPTION_LINE_HEIGHT: f64 = 20.0;
 
 /// Block spacing (vertical space between blocks)
-const BLOCK_SPACING: f64 = 22.0;
+const BLOCK_SPACING: f64 = 20.0;
 
 /// Extra space above headings
-const HEADING_SPACE_ABOVE: f64 = 28.0;
+const HEADING_SPACE_ABOVE: f64 = 25.0;
 
 // ---------------------------------------------------------------------------
 // Current palette and font scale (from colour mode and user preference)
@@ -136,6 +136,11 @@ fn color_subtitle() -> [f64; 3] {
 /// Get the current secondary color.
 fn color_secondary() -> [f64; 3] {
     CURRENT_PALETTE.with(|p| p.borrow().secondary)
+}
+
+/// Get the current byline color (plush red for small caps).
+fn color_byline() -> [f64; 3] {
+    CURRENT_PALETTE.with(|p| p.borrow().byline)
 }
 
 /// Get the current link color.
@@ -212,7 +217,7 @@ pub(crate) fn render_document(doc: &Document, _mtm: MainThreadMarker) -> RenderR
                 scaled(BYLINE_SIZE),
                 scaled(BYLINE_LINE_HEIGHT),
                 FontStyle::SmallCaps,
-                color_secondary(),
+                color_byline(),
             );
             append_spacing(&attributed, scaled(BLOCK_SPACING) * 2.0);  // more space before body content
         }
@@ -462,6 +467,7 @@ enum FontStyle {
     Italic,
     BoldItalic,
     SmallCaps,  // For byline
+    Icon,       // Phosphor icon font
 }
 
 /// Create NSFont directly from the stored CGFont.
@@ -497,6 +503,7 @@ fn cgfont_to_nsfont(style: FontStyle, size: f64) -> Option<Retained<NSFont>> {
         FontStyle::Regular | FontStyle::SmallCaps => crate::ETBOOK_ROMAN.get().map(|p| p.0),
         FontStyle::Bold => crate::ETBOOK_BOLD.get().map(|p| p.0),
         FontStyle::Italic | FontStyle::BoldItalic => crate::ETBOOK_ITALIC.get().map(|p| p.0),
+        FontStyle::Icon => crate::PHOSPHOR_LIGHT_FONT.get().map(|p| p.0),
     };
 
     let cg_font = cg_font_ptr?;
@@ -708,8 +715,9 @@ fn is_external_link(url: &str) -> bool {
     true
 }
 
-/// External link indicator character (arrow pointing up-right)
-const EXTERNAL_LINK_ICON: &str = "\u{2009}↗"; // thin space + arrow
+/// External link indicator character (Phosphor arrow-square-out icon)
+/// Codepoint 61731 (0xF123) from Phosphor Light font
+const EXTERNAL_LINK_ICON: char = '\u{F123}';
 
 /// Append a clickable link with underline
 fn append_link(
@@ -722,13 +730,8 @@ fn append_link(
 ) {
     let is_external = is_external_link(url);
 
-    // Add icon for external links
-    let display_text = if is_external {
-        format!("{}{}", text, EXTERNAL_LINK_ICON)
-    } else {
-        text.to_string()
-    };
-    let ns_string = NSString::from_str(&display_text);
+    // Text part (with ET Book font)
+    let text_ns = NSString::from_str(text);
 
     let font = match cgfont_to_nsfont(FontStyle::Regular, font_size) {
         Some(f) => f,
@@ -742,52 +745,45 @@ fn append_link(
     para_style.setMinimumLineHeight(line_height);
     para_style.setMaximumLineHeight(line_height);
 
-    let segment = NSMutableAttributedString::new();
-    segment.replaceCharactersInRange_withString(
-        objc2_foundation::NSRange::new(0, 0),
-        &ns_string,
-    );
-
-    let range = objc2_foundation::NSRange::new(0, ns_string.length());
-
     // Create URL for the link
     let url_string = NSString::from_str(url);
     let ns_url = objc2_foundation::NSURL::URLWithString(&url_string);
+
+    // Build the text segment
+    let segment = NSMutableAttributedString::new();
+    segment.replaceCharactersInRange_withString(
+        objc2_foundation::NSRange::new(0, 0),
+        &text_ns,
+    );
+
+    let text_range = objc2_foundation::NSRange::new(0, text_ns.length());
 
     unsafe {
         segment.addAttribute_value_range(
             objc2_app_kit::NSFontAttributeName,
             &font,
-            range,
+            text_range,
         );
         segment.addAttribute_value_range(
             objc2_app_kit::NSForegroundColorAttributeName,
             &ns_color,
-            range,
+            text_range,
         );
         segment.addAttribute_value_range(
             objc2_app_kit::NSParagraphStyleAttributeName,
             &para_style,
-            range,
-        );
-
-        // Add underline (only for the text part, not the icon)
-        // Use NSString length (UTF-16 code units), not Rust str len (UTF-8 bytes)
-        let text_ns = NSString::from_str(text);
-        let text_range = objc2_foundation::NSRange::new(0, text_ns.length());
-        let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
-        segment.addAttribute_value_range(
-            objc2_app_kit::NSUnderlineStyleAttributeName,
-            &underline_style,
             text_range,
         );
 
-        // Add link URL (whole thing is clickable)
-        if let Some(url) = ns_url {
+        // No underline - Tufte style uses color alone for links
+        // (underlines were visually heavy)
+
+        // Add link URL
+        if let Some(ref url) = ns_url {
             segment.addAttribute_value_range(
                 objc2_app_kit::NSLinkAttributeName,
-                &url,
-                range,
+                url,
+                text_range,
             );
         }
 
@@ -796,11 +792,62 @@ fn append_link(
         segment.addAttribute_value_range(
             objc2_app_kit::NSKernAttributeName,
             &kern,
-            range,
+            text_range,
         );
     }
 
     attributed.appendAttributedString(&segment);
+
+    // Add external link icon with Phosphor font (if external)
+    if is_external {
+        // Thin space + icon character
+        let icon_text = format!("\u{2009}{}", EXTERNAL_LINK_ICON);
+        let icon_ns = NSString::from_str(&icon_text);
+
+        // Use Phosphor font for the icon, slightly smaller than body
+        let icon_size = font_size * 0.85;
+        let icon_font = match cgfont_to_nsfont(FontStyle::Icon, icon_size) {
+            Some(f) => f,
+            None => NSFont::systemFontOfSize(icon_size),
+        };
+
+        let icon_segment = NSMutableAttributedString::new();
+        icon_segment.replaceCharactersInRange_withString(
+            objc2_foundation::NSRange::new(0, 0),
+            &icon_ns,
+        );
+
+        let icon_range = objc2_foundation::NSRange::new(0, icon_ns.length());
+
+        unsafe {
+            icon_segment.addAttribute_value_range(
+                objc2_app_kit::NSFontAttributeName,
+                &icon_font,
+                icon_range,
+            );
+            icon_segment.addAttribute_value_range(
+                objc2_app_kit::NSForegroundColorAttributeName,
+                &ns_color,
+                icon_range,
+            );
+            icon_segment.addAttribute_value_range(
+                objc2_app_kit::NSParagraphStyleAttributeName,
+                &para_style,
+                icon_range,
+            );
+
+            // Make icon clickable too
+            if let Some(ref url) = ns_url {
+                icon_segment.addAttribute_value_range(
+                    objc2_app_kit::NSLinkAttributeName,
+                    url,
+                    icon_range,
+                );
+            }
+        }
+
+        attributed.appendAttributedString(&icon_segment);
+    }
 }
 
 fn append_code_inline(attributed: &NSMutableAttributedString, text: &str) {

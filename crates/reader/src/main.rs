@@ -50,6 +50,7 @@ thread_local! {
 const ET_BOOK_ROMAN: &[u8] = include_bytes!("../fonts/et-book-roman-line-figures.otf");
 const ET_BOOK_BOLD: &[u8] = include_bytes!("../fonts/et-book-bold-line-figures.otf");
 const ET_BOOK_ITALIC: &[u8] = include_bytes!("../fonts/et-book-display-italic-old-style-figures.otf");
+const PHOSPHOR_LIGHT: &[u8] = include_bytes!("../fonts/phosphor-light.ttf");
 
 /// Max content width (Tufte style narrow column)
 const MAX_CONTENT_WIDTH: f64 = 580.0;
@@ -117,6 +118,7 @@ unsafe impl Sync for CGFontPtr {}
 pub(crate) static ETBOOK_ROMAN: OnceLock<CGFontPtr> = OnceLock::new();
 pub(crate) static ETBOOK_BOLD: OnceLock<CGFontPtr> = OnceLock::new();
 pub(crate) static ETBOOK_ITALIC: OnceLock<CGFontPtr> = OnceLock::new();
+pub(crate) static PHOSPHOR_LIGHT_FONT: OnceLock<CGFontPtr> = OnceLock::new();
 
 // Channel to send document from async thread to main thread
 static DOCUMENT_SENDER: std::sync::OnceLock<mpsc::Sender<Document>> = std::sync::OnceLock::new();
@@ -192,6 +194,11 @@ define_class!(
             container.addSubview(&scroll_view);
             container.addSubview(&userland_bar);
 
+            // Add top fade gradient (on top of scroll view for visual effect)
+            let fade_view = create_top_fade_view(content_rect, mtm);
+            container.addSubview(&fade_view);
+            TOP_FADE_VIEW.with(|tv| *tv.borrow_mut() = Some(fade_view.clone()));
+
             // Enable autoresizing for scroll view
             scroll_view.setAutoresizingMask(
                 objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
@@ -200,6 +207,11 @@ define_class!(
             // Userland bar: fixed height, width stretches
             userland_bar.setAutoresizingMask(
                 objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
+            );
+            // Fade view: fixed height, stays at top, width stretches
+            fade_view.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin,
             );
 
             // Set container as content view
@@ -335,7 +347,7 @@ fn update_text_container_width() {
 const TOP_FADE_HEIGHT: f64 = 40.0;
 
 fn create_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 900.0));
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1024.0, 1024.0));
 
     // Use FullSizeContentView to extend content behind the title bar
     let style = NSWindowStyleMask::Titled
@@ -449,7 +461,24 @@ fn create_scroll_view(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSScroll
     let bg_color = palette.background_color();
     scroll_view.setBackgroundColor(&bg_color);
 
+    // Set scroller knob style based on colour mode (dark knob for light backgrounds)
+    let mode = COLOUR_MODE.with(|m| *m.borrow());
+    update_scroller_style(&scroll_view, mode);
+
     scroll_view
+}
+
+/// Update the scroller knob style for the given colour mode.
+fn update_scroller_style(scroll_view: &NSScrollView, mode: ColourMode) {
+    // NSScrollerKnobStyleDark = 1, NSScrollerKnobStyleLight = 2
+    let knob_style: isize = match mode {
+        ColourMode::Light => 1,      // Dark knob on light background
+        ColourMode::Dark => 2,       // Light knob on dark background
+        ColourMode::HighContrast => 2, // Light knob on black background
+    };
+    unsafe {
+        let _: () = objc2::msg_send![scroll_view, setScrollerKnobStyle: knob_style];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -716,32 +745,43 @@ fn open_drawer() {
         }
     });
 
-    // Add drawer view to window and animate
+    // Add drawer view to window and animate it sliding in
     WINDOW.with(|w| {
         if let Some(window) = w.borrow().as_ref() {
             if let Some(content_view) = window.contentView() {
                 DRAWER_VIEW.with(|dv| {
                     if let Some(drawer) = dv.borrow().as_ref() {
-                        // Position drawer on the right side
                         let content_frame = content_view.frame();
-                        let drawer_frame = NSRect::new(
+
+                        // Start position: off-screen to the right
+                        let start_frame = NSRect::new(
+                            NSPoint::new(content_frame.size.width, USERLAND_BAR_HEIGHT),
+                            NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
+                        );
+                        // End position: visible on the right
+                        let end_frame = NSRect::new(
                             NSPoint::new(content_frame.size.width - DRAWER_WIDTH, USERLAND_BAR_HEIGHT),
                             NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
                         );
-                        drawer.setFrame(drawer_frame);
+
+                        // Set initial position off-screen
+                        drawer.setFrame(start_frame);
                         drawer.setHidden(false);
 
                         // Add to content view if not already
                         if unsafe { drawer.superview() }.is_none() {
                             content_view.addSubview(drawer);
                         }
+
+                        // Animate drawer sliding in
+                        animate_view_frame(drawer, end_frame);
                     }
                 });
             }
         }
     });
 
-    // Shrink scroll view to make room
+    // Shrink scroll view to make room (animated)
     resize_scroll_view_for_drawer(true);
 }
 
@@ -749,15 +789,30 @@ fn open_drawer() {
 fn close_drawer() {
     DRAWER_OPEN.with(|d| d.set(false));
 
-    // Hide drawer view
-    DRAWER_VIEW.with(|dv| {
-        if let Some(drawer) = dv.borrow().as_ref() {
-            drawer.setHidden(true);
+    // Restore scroll view size first (animated) - this will cover the drawer
+    resize_scroll_view_for_drawer(false);
+
+    // Animate drawer sliding out
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            if let Some(content_view) = window.contentView() {
+                DRAWER_VIEW.with(|dv| {
+                    if let Some(drawer) = dv.borrow().as_ref() {
+                        let content_frame = content_view.frame();
+
+                        // End position: off-screen to the right
+                        let end_frame = NSRect::new(
+                            NSPoint::new(content_frame.size.width, USERLAND_BAR_HEIGHT),
+                            NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
+                        );
+
+                        // Animate drawer sliding out
+                        animate_view_frame(drawer, end_frame);
+                    }
+                });
+            }
         }
     });
-
-    // Restore scroll view size
-    resize_scroll_view_for_drawer(false);
 }
 
 /// Drawer animation duration
@@ -810,11 +865,11 @@ fn resize_scroll_view_for_drawer(drawer_open: bool) {
                         // Animate the frame change
                         animate_view_frame(&subview, new_frame);
 
-                        // Set corner radius on the scroll view's layer
+                        // Animate corner radius on the scroll view's layer
                         subview.setWantsLayer(true);
                         if let Some(layer) = subview.layer() {
-                            // Animate corner radius using raw message send
-                            animate_layer_corner_radius(&layer as *const _ as *mut std::ffi::c_void, corner_radius);
+                            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
+                            animate_layer_corner_radius(layer_ptr, corner_radius);
                             // Clip to bounds for rounded corners
                             layer.setMasksToBounds(drawer_open);
                         }
@@ -969,20 +1024,17 @@ fn create_drawer_view(mtm: MainThreadMarker) -> Retained<NSView> {
         }
     }
 
-    // Add tab labels
-    let tabs = [
-        ("Bookmarks", [0.30, 0.85, 0.40]),  // green
-        ("History", [0.95, 0.55, 0.30]),    // orange
-        ("Settings", [0.55, 0.75, 0.90]),   // blue
-    ];
+    // Add tab labels (grey text, aligned to top)
+    let tabs = ["Bookmarks", "History", "Settings"];
 
-    for (i, (name, color)) in tabs.iter().enumerate() {
-        let y = frame.size.height - 60.0 - (i as f64 * 50.0);
+    for (i, name) in tabs.iter().enumerate() {
+        // Position from top: use negative offset from top of frame
+        // Labels will be repositioned when drawer is added to window
+        let y_from_top = 40.0 + (i as f64 * 36.0);
 
-        // Tab label
         let label_frame = NSRect::new(
-            NSPoint::new(20.0, y),
-            NSSize::new(DRAWER_WIDTH - 40.0, 40.0),
+            NSPoint::new(20.0, frame.size.height - y_from_top - 24.0),
+            NSSize::new(DRAWER_WIDTH - 40.0, 24.0),
         );
         let label = NSTextField::initWithFrame(mtm.alloc(), label_frame);
         label.setBezeled(false);
@@ -990,13 +1042,19 @@ fn create_drawer_view(mtm: MainThreadMarker) -> Retained<NSView> {
         label.setEditable(false);
         label.setSelectable(false);
 
+        // Grey text color
         let text_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
-            color[0], color[1], color[2], 1.0,
+            0.6, 0.6, 0.6, 1.0,
         );
         label.setTextColor(Some(&text_color));
-        let font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
+        let font = objc2_app_kit::NSFont::systemFontOfSize(14.0);
         label.setFont(Some(&font));
         label.setStringValue(&objc2_foundation::NSString::from_str(name));
+
+        // Keep label at top when drawer resizes (flexible bottom margin)
+        label.setAutoresizingMask(
+            objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin
+        );
 
         drawer.addSubview(&label);
     }
@@ -1287,11 +1345,19 @@ fn apply_colour_mode(mode: ColourMode) {
         if let Some(window) = w.borrow().as_ref() {
             window.setBackgroundColor(Some(&bg_color));
 
-            // Update scroll view background
+            // Find and update scroll view in container
             if let Some(content_view) = window.contentView() {
-                // The content view should be the scroll view
-                if let Some(scroll_view) = content_view.downcast_ref::<NSScrollView>() {
-                    scroll_view.setBackgroundColor(&bg_color);
+                let subviews = content_view.subviews();
+                for i in 0..subviews.len() {
+                    let subview = subviews.objectAtIndex(i);
+                    // Check if this is the scroll view (positioned above userland bar)
+                    if subview.frame().origin.y > 0.0 {
+                        if let Some(scroll_view) = subview.downcast_ref::<NSScrollView>() {
+                            scroll_view.setBackgroundColor(&bg_color);
+                            update_scroller_style(scroll_view, mode);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1307,12 +1373,18 @@ fn apply_colour_mode(mode: ColourMode) {
         }
     });
 
+    // Update top fade gradient
+    TOP_FADE_VIEW.with(|tv| {
+        if let Some(fade_view) = tv.borrow().as_ref() {
+            update_top_fade_gradient(fade_view);
+        }
+    });
 }
 
-/// Configure link text attributes with the given palette
+/// Configure link text attributes with the given palette.
+/// Links use Tufte color (dark red) without underline - cursor changes to pointer on hover.
 fn configure_link_appearance_with_palette(text_view: &ReaderTextView, palette: &ColourPalette) {
     let link_color = palette.link_color();
-    let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
 
     unsafe {
         let dict: *mut objc2::runtime::AnyObject = objc2::msg_send![
@@ -1320,16 +1392,19 @@ fn configure_link_appearance_with_palette(text_view: &ReaderTextView, palette: &
             new
         ];
 
+        // Color only - no underline (Tufte style)
         let _: () = objc2::msg_send![
             dict,
             setObject: &*link_color,
             forKey: objc2_app_kit::NSForegroundColorAttributeName
         ];
 
+        // Set cursor to pointing hand when hovering over links
+        let pointing_hand = objc2_app_kit::NSCursor::pointingHandCursor();
         let _: () = objc2::msg_send![
             dict,
-            setObject: &*underline_style,
-            forKey: objc2_app_kit::NSUnderlineStyleAttributeName
+            setObject: &*pointing_hand,
+            forKey: objc2_app_kit::NSCursorAttributeName
         ];
 
         let _: () = objc2::msg_send![
@@ -1365,6 +1440,16 @@ fn display_document(doc: &Document) {
                 text_storage.setAttributedString(&result.attributed_string);
             }
 
+            // Scroll to top of new document
+            let scroll_view: Option<Retained<NSScrollView>> =
+                unsafe { objc2::msg_send![text_view, enclosingScrollView] };
+            if let Some(sv) = scroll_view {
+                let clip_view = sv.contentView();
+                let origin = clip_view.bounds().origin;
+                clip_view.setBoundsOrigin(NSPoint::new(origin.x, 0.0));
+                sv.reflectScrolledClipView(&clip_view);
+            }
+
             // Update window title
             WINDOW.with(|w| {
                 if let Some(window) = w.borrow().as_ref() {
@@ -1397,10 +1482,10 @@ fn register_fonts() {
         ) -> bool;
     }
 
-    let font_names = ["ET Book Roman", "ET Book Bold", "ET Book Italic"];
-    let font_storages = [&ETBOOK_ROMAN, &ETBOOK_BOLD, &ETBOOK_ITALIC];
+    let font_names = ["ET Book Roman", "ET Book Bold", "ET Book Italic", "Phosphor Light"];
+    let font_storages = [&ETBOOK_ROMAN, &ETBOOK_BOLD, &ETBOOK_ITALIC, &PHOSPHOR_LIGHT_FONT];
 
-    for (i, font_data) in [ET_BOOK_ROMAN, ET_BOOK_BOLD, ET_BOOK_ITALIC].iter().enumerate() {
+    for (i, font_data) in [ET_BOOK_ROMAN, ET_BOOK_BOLD, ET_BOOK_ITALIC, PHOSPHOR_LIGHT].iter().enumerate() {
         let data_arc = Arc::new(font_data.to_vec());
         let provider = CGDataProvider::from_buffer(data_arc);
         match CGFont::from_data_provider(provider) {

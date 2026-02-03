@@ -184,7 +184,7 @@ fn should_skip_element(el: &scraper::node::Element) -> bool {
         "mw-references-wrap",
         "reflist",
         "refbegin",
-        "reference",
+        // "reference" removed - we want citation numbers [1], [2] to appear
         "toc",
         "infobox",
         "metadata",
