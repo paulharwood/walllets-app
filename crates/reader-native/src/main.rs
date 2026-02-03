@@ -87,6 +87,10 @@ thread_local! {
     static STATUS_PANEL: RefCell<Option<Retained<objc2_app_kit::NSTextField>>> = const { RefCell::new(None) };
     /// Current URL being displayed.
     static CURRENT_URL: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Navigation history (list of visited URLs).
+    static HISTORY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Current position in history (index into HISTORY).
+    static HISTORY_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Store registered CGFonts for direct CTFont creation
@@ -486,7 +490,7 @@ fn create_userland_bar(
                 fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
             }
             let sel = objc2::sel!(setBackgroundColor:);
-            let layer_ptr: *mut std::ffi::c_void = std::mem::transmute(&*layer);
+            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
             let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
             objc_msgSend(layer_ptr, sel_ptr, cg_color);
         }
@@ -565,13 +569,143 @@ pub(crate) fn refresh_status_panel() {
 }
 
 /// Set the URL displayed in the user input field.
-#[allow(dead_code)]  // Will be used when URL navigation is implemented
-pub(crate) fn set_url(url: &str) {
+fn set_url(url: &str) {
     CURRENT_URL.with(|u| *u.borrow_mut() = url.to_string());
     USER_INPUT.with(|ui| {
         if let Some(input) = ui.borrow().as_ref() {
             input.setStringValue(&objc2_foundation::NSString::from_str(url));
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// History Navigation
+// ---------------------------------------------------------------------------
+
+/// Navigate to a URL, adding it to history.
+/// If we're not at the end of history, truncate forward history.
+#[allow(dead_code)]  // Will be used when link clicking is implemented
+pub(crate) fn navigate_to(url: &str) {
+    HISTORY.with(|h| {
+        let mut history = h.borrow_mut();
+        let current_index = HISTORY_INDEX.with(|i| i.get());
+
+        // If we're not at the end, truncate forward history
+        if current_index + 1 < history.len() {
+            history.truncate(current_index + 1);
+        }
+
+        // Add new URL to history
+        history.push(url.to_string());
+        HISTORY_INDEX.with(|i| i.set(history.len() - 1));
+    });
+
+    // Update UI and load the URL
+    set_url(url);
+    load_url(url);
+}
+
+/// Go back in history. Returns true if successful.
+pub(crate) fn navigate_back() -> bool {
+    let can_go = HISTORY_INDEX.with(|i| i.get() > 0);
+    if !can_go {
+        return false;
+    }
+
+    HISTORY_INDEX.with(|i| i.set(i.get() - 1));
+
+    let url = HISTORY.with(|h| {
+        let history = h.borrow();
+        let index = HISTORY_INDEX.with(|i| i.get());
+        history.get(index).cloned()
+    });
+
+    if let Some(url) = url {
+        set_url(&url);
+        load_url(&url);
+        true
+    } else {
+        false
+    }
+}
+
+/// Go forward in history. Returns true if successful.
+pub(crate) fn navigate_forward() -> bool {
+    let can_go = HISTORY.with(|h| {
+        let history = h.borrow();
+        let index = HISTORY_INDEX.with(|i| i.get());
+        index + 1 < history.len()
+    });
+
+    if !can_go {
+        return false;
+    }
+
+    HISTORY_INDEX.with(|i| i.set(i.get() + 1));
+
+    let url = HISTORY.with(|h| {
+        let history = h.borrow();
+        let index = HISTORY_INDEX.with(|i| i.get());
+        history.get(index).cloned()
+    });
+
+    if let Some(url) = url {
+        set_url(&url);
+        load_url(&url);
+        true
+    } else {
+        false
+    }
+}
+
+/// Load a URL by resolving the protocol and displaying the document.
+fn load_url(url: &str) {
+    let url = url.to_string();
+
+    // Spawn async task to fetch document
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            match protocols::resolve(&url).await {
+                Ok(protocol) => {
+                    let mut toolkit = NativeViewToolkit::new();
+                    protocol.build(&mut toolkit);
+                    if let Some(doc) = toolkit.document {
+                        // Dispatch to main thread
+                        unsafe {
+                            use std::ffi::c_void;
+                            extern "C" {
+                                fn dispatch_async_f(
+                                    queue: *mut c_void,
+                                    context: *mut c_void,
+                                    work: extern "C" fn(*mut c_void),
+                                );
+                                static _dispatch_main_q: c_void;
+                            }
+
+                            let doc_box = Box::new(doc);
+                            let doc_ptr = Box::into_raw(doc_box) as *mut c_void;
+
+                            extern "C" fn display_callback(context: *mut c_void) {
+                                unsafe {
+                                    let doc = Box::from_raw(context as *mut Document);
+                                    display_document(&doc);
+                                }
+                            }
+
+                            dispatch_async_f(
+                                std::ptr::addr_of!(_dispatch_main_q) as *mut c_void,
+                                doc_ptr,
+                                display_callback,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Protocol error: {e}");
+                }
+            }
+        });
     });
 }
 
@@ -892,8 +1026,10 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "hello://".to_string());
 
-    // Store initial URL for display
+    // Store initial URL for display and add to history
     CURRENT_URL.with(|u| *u.borrow_mut() = uri.clone());
+    HISTORY.with(|h| h.borrow_mut().push(uri.clone()));
+    HISTORY_INDEX.with(|i| i.set(0));
 
     eprintln!("Resolving {uri}...");
 

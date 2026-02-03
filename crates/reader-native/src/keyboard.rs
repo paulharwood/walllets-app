@@ -10,6 +10,8 @@
 //! - Cmd++/Cmd+=: increase font size (up to 200%)
 //! - Cmd+-: decrease font size (down to 50%)
 //! - Cmd+0: reset font size to 100%
+//! - Cmd+[: navigate back in history
+//! - Cmd+]: navigate forward in history
 
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
@@ -169,6 +171,16 @@ define_class!(
                 // Cmd+0: reset font scale to 100%
                 "0" if has_cmd => {
                     crate::reset_font_scale();
+                }
+
+                // Cmd+[: navigate back
+                "[" if has_cmd => {
+                    crate::navigate_back();
+                }
+
+                // Cmd+]: navigate forward
+                "]" if has_cmd => {
+                    crate::navigate_forward();
                 }
 
                 // Pass unhandled keys to super
