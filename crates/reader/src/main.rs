@@ -1,128 +1,1332 @@
-mod icons;
+//! Native macOS reader using AppKit.
+//!
+//! Uses NSWindow + NSTextView for document rendering with full native text
+//! layout, accessibility, and scroll physics.
+
+mod colour;
+mod document_renderer;
+mod keyboard;
 mod protocols;
-mod userland;
-mod view;
 
-use wallets_core::*;
+pub(crate) use colour::{ColourMode, ColourPalette};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+use std::cell::RefCell;
+use std::sync::mpsc;
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, ClassType, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
+    NSScrollView, NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+};
+
+use crate::keyboard::ReaderTextView;
+use objc2_foundation::{
+    ns_string, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+};
+use wallets_core::{Document, ViewToolkit};
+
+/// Anti-aliasing mode for text rendering comparison
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AAMode {
+    /// Default macOS text rendering
+    Default,
+    /// Disable font smoothing (sharper but potentially jagged)
+    NoSmoothing,
+    /// Disable all anti-aliasing (aliased/pixelated)
+    NoAA,
+}
+
+// Store AA mode globally
+thread_local! {
+    static AA_MODE: std::cell::Cell<AAMode> = const { std::cell::Cell::new(AAMode::Default) };
+}
+
+// ---------------------------------------------------------------------------
+// Embedded fonts (ET Book)
+// ---------------------------------------------------------------------------
+
+const ET_BOOK_ROMAN: &[u8] = include_bytes!("../fonts/et-book-roman-line-figures.otf");
+const ET_BOOK_BOLD: &[u8] = include_bytes!("../fonts/et-book-bold-line-figures.otf");
+const ET_BOOK_ITALIC: &[u8] = include_bytes!("../fonts/et-book-display-italic-old-style-figures.otf");
+
+/// Max content width (Tufte style narrow column)
+const MAX_CONTENT_WIDTH: f64 = 580.0;
+
+// Margin on each side of the text
+const TEXT_INSET: f64 = 80.0;
+
+// ---------------------------------------------------------------------------
+// Userland bar constants
+// ---------------------------------------------------------------------------
+
+/// Height of the userland bar at bottom of window
+const USERLAND_BAR_HEIGHT: f64 = 28.0;
+/// Padding inside the userland bar
+const USERLAND_BAR_PADDING: f64 = 8.0;
+/// Width reserved for status panel on the right
+const STATUS_PANEL_WIDTH: f64 = 200.0;
+/// Width of hamburger button
+const HAMBURGER_BUTTON_WIDTH: f64 = 32.0;
+/// Width of drawer panel when open
+const DRAWER_WIDTH: f64 = 250.0;
+
+// Store window globally to prevent deallocation
+thread_local! {
+    static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+    static TEXT_VIEW: RefCell<Option<Retained<ReaderTextView>>> = const { RefCell::new(None) };
+    static WINDOW_DELEGATE: RefCell<Option<Retained<WindowDelegate>>> = const { RefCell::new(None) };
+    /// Heading positions for keyboard navigation.
+    static HEADINGS: RefCell<Vec<document_renderer::HeadingPosition>> = const { RefCell::new(Vec::new()) };
+    /// Current focused heading index (for H/L navigation).
+    static FOCUSED_HEADING: RefCell<Option<usize>> = const { RefCell::new(None) };
+    /// Current colour mode.
+    static COLOUR_MODE: RefCell<ColourMode> = const { RefCell::new(ColourMode::Light) };
+    /// Current document (for re-rendering on mode change).
+    static CURRENT_DOCUMENT: RefCell<Option<wallets_core::Document>> = const { RefCell::new(None) };
+    /// URL display field (Userland).
+    static USER_INPUT: RefCell<Option<Retained<objc2_app_kit::NSTextField>>> = const { RefCell::new(None) };
+    /// Status panel showing codes, font size, colour mode (Userland).
+    static STATUS_PANEL: RefCell<Option<Retained<objc2_app_kit::NSTextField>>> = const { RefCell::new(None) };
+    /// Current URL being displayed.
+    static CURRENT_URL: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Navigation history (list of visited URLs).
+    static HISTORY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Current position in history (index into HISTORY).
+    static HISTORY_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Drawer open state.
+    static DRAWER_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Drawer view.
+    static DRAWER_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
+    /// Hamburger button.
+    static HAMBURGER_BUTTON: RefCell<Option<Retained<objc2_app_kit::NSButton>>> = const { RefCell::new(None) };
+}
+
+// Store registered CGFonts for direct CTFont creation
+use std::sync::OnceLock;
+
+// Wrapper to make CGFont pointer Send+Sync (CGFonts are thread-safe)
+#[derive(Clone, Copy)]
+struct CGFontPtr(*mut std::ffi::c_void);
+unsafe impl Send for CGFontPtr {}
+unsafe impl Sync for CGFontPtr {}
+
+pub(crate) static ETBOOK_ROMAN: OnceLock<CGFontPtr> = OnceLock::new();
+pub(crate) static ETBOOK_BOLD: OnceLock<CGFontPtr> = OnceLock::new();
+pub(crate) static ETBOOK_ITALIC: OnceLock<CGFontPtr> = OnceLock::new();
+
+// Channel to send document from async thread to main thread
+static DOCUMENT_SENDER: std::sync::OnceLock<mpsc::Sender<Document>> = std::sync::OnceLock::new();
+
+// ---------------------------------------------------------------------------
+// ViewToolkit implementation
+// ---------------------------------------------------------------------------
+
+struct NativeViewToolkit {
+    document: Option<Document>,
+}
+
+impl NativeViewToolkit {
+    fn new() -> Self {
+        Self { document: None }
+    }
+}
+
+impl ViewToolkit for NativeViewToolkit {
+    fn set_document(&mut self, doc: Document) {
+        self.document = Some(doc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App Delegate
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AppDelegate"]
+    pub struct AppDelegate;
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            let mtm = MainThreadMarker::from(self);
+            let window = create_window(mtm);
+
+            // Get content rect and create container view
+            let content_rect = window.contentView().unwrap().frame();
+            let container = NSView::initWithFrame(mtm.alloc(), content_rect);
+
+            // Create userland bar at bottom
+            let (userland_bar, user_input, status_panel) = create_userland_bar(content_rect, mtm);
+
+            // Set initial URL in user input
+            let url = CURRENT_URL.with(|u| u.borrow().clone());
+            user_input.setStringValue(&objc2_foundation::NSString::from_str(&url));
+
+            USER_INPUT.with(|ui| *ui.borrow_mut() = Some(user_input));
+            STATUS_PANEL.with(|sp| *sp.borrow_mut() = Some(status_panel));
+
+            // Create scroll view (above userland bar)
+            let scroll_rect = NSRect::new(
+                NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
+                NSSize::new(content_rect.size.width, content_rect.size.height - USERLAND_BAR_HEIGHT),
+            );
+            let scroll_view = create_scroll_view(scroll_rect, mtm);
+            let text_view = create_text_view(&scroll_view, mtm);
+
+            // Store text view for later updates
+            TEXT_VIEW.with(|tv| *tv.borrow_mut() = Some(text_view.clone()));
+
+            // Set loading message
+            let loading_text = objc2_foundation::NSString::from_str("Loading...");
+            text_view.setString(&loading_text);
+
+            // Add subviews to container
+            container.addSubview(&scroll_view);
+            container.addSubview(&userland_bar);
+
+            // Enable autoresizing for scroll view
+            scroll_view.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            // Userland bar: fixed height, width stretches
+            userland_bar.setAutoresizingMask(
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
+            );
+
+            // Set container as content view
+            window.setContentView(Some(&container));
+
+            // Show window
+            window.center();
+            window.makeKeyAndOrderFront(None);
+
+            // Set window delegate for resize handling
+            let win_delegate = WindowDelegate::new(mtm);
+            let win_delegate_proto: &ProtocolObject<dyn NSWindowDelegate> =
+                ProtocolObject::from_ref(&*win_delegate);
+            window.setDelegate(Some(win_delegate_proto));
+
+            // Store window and delegate to prevent deallocation
+            WINDOW_DELEGATE.with(|wd| *wd.borrow_mut() = Some(win_delegate));
+            WINDOW.with(|w| *w.borrow_mut() = Some(window));
+
+            // Initial text container sizing
+            update_text_container_width();
+        }
+
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
+            true
+        }
+    }
+);
+
+impl AppDelegate {
+    fn new(_mtm: MainThreadMarker) -> Retained<Self> {
+        let class = Self::class();
+        unsafe {
+            let obj: *mut Self = objc2::msg_send![class, new];
+            Retained::from_raw(obj).unwrap()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window Delegate (handles resize for responsive text)
+// ---------------------------------------------------------------------------
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "WindowDelegate"]
+    pub struct WindowDelegate;
+
+    unsafe impl NSObjectProtocol for WindowDelegate {}
+
+    unsafe impl NSWindowDelegate for WindowDelegate {
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            update_text_container_width();
+        }
+    }
+);
+
+impl WindowDelegate {
+    fn new(_mtm: MainThreadMarker) -> Retained<Self> {
+        let class = Self::class();
+        unsafe {
+            let obj: *mut Self = objc2::msg_send![class, new];
+            Retained::from_raw(obj).unwrap()
+        }
+    }
+}
+
+/// Apply AA mode settings to a text view via its layer.
+fn configure_text_view_aa(text_view: &NSTextView) {
+    let aa_mode = AA_MODE.with(|m| m.get());
+
+    // Make the view layer-backed so we can configure rendering
+    text_view.setWantsLayer(true);
+
+    if let Some(layer) = text_view.layer() {
+        // Set layer properties based on AA mode
+        match aa_mode {
+            AAMode::Default => {
+                // Default rendering - no changes needed
+            }
+            AAMode::NoSmoothing => {
+                // Disable font smoothing by setting magnification filter
+                // This approximates sharper rendering
+                unsafe {
+                    // Set shouldRasterize to get sharper edges
+                    let _: () = objc2::msg_send![&*layer, setShouldRasterize: true];
+                    let _: () = objc2::msg_send![&*layer, setRasterizationScale: 2.0f64];
+                }
+            }
+            AAMode::NoAA => {
+                // Try to disable AA by using nearest-neighbor filtering
+                unsafe {
+                    let _: () = objc2::msg_send![&*layer, setShouldRasterize: true];
+                    let _: () = objc2::msg_send![&*layer, setRasterizationScale: 1.0f64];
+                    // Use nearest neighbor magnification filter
+                    let _: () = objc2::msg_send![&*layer, setMagnificationFilter: ns_string!("nearest")];
+                    let _: () = objc2::msg_send![&*layer, setMinificationFilter: ns_string!("nearest")];
+                }
+            }
+        }
+    }
+}
+
+/// Update text container width based on window size.
+/// Uses min(available_width, MAX_CONTENT_WIDTH) for responsive reflow.
+fn update_text_container_width() {
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            let content_width = window.contentView().map(|v| v.frame().size.width).unwrap_or(800.0);
+            // Available width = content width - 2 * inset
+            let available = content_width - (TEXT_INSET * 2.0);
+            let text_width = available.clamp(200.0, MAX_CONTENT_WIDTH);
+
+            TEXT_VIEW.with(|tv| {
+                if let Some(text_view) = tv.borrow().as_ref() {
+                    if let Some(container) = unsafe { text_view.textContainer() } {
+                        container.setContainerSize(NSSize::new(text_width, f64::MAX));
+                    }
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Window Creation
+// ---------------------------------------------------------------------------
+
+fn create_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 900.0));
+
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+
+    // SAFETY: All parameters are valid
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            frame,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+
+    // Set title based on AA mode
+    let aa_mode = AA_MODE.with(|m| m.get());
+    let title = match aa_mode {
+        AAMode::Default => "Wallets Reader (Default AA)",
+        AAMode::NoSmoothing => "Wallets Reader (No Font Smoothing)",
+        AAMode::NoAA => "Wallets Reader (No Anti-Aliasing)",
+    };
+    let ns_title = objc2_foundation::NSString::from_str(title);
+    window.setTitle(&ns_title);
+    window.setMinSize(NSSize::new(400.0, 300.0));
+
+    // Set background color from current colour mode
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    let bg_color = palette.background_color();
+    window.setBackgroundColor(Some(&bg_color));
+
+    // SAFETY: We manage the window ourselves
+    unsafe { window.setReleasedWhenClosed(false) };
+
+    window
+}
+
+// ---------------------------------------------------------------------------
+// Scroll View Creation
+// ---------------------------------------------------------------------------
+
+fn create_scroll_view(frame: NSRect, mtm: MainThreadMarker) -> Retained<NSScrollView> {
+    let scroll_view = NSScrollView::initWithFrame(mtm.alloc(), frame);
+
+    scroll_view.setHasVerticalScroller(true);
+    scroll_view.setHasHorizontalScroller(false);
+    scroll_view.setAutohidesScrollers(true);
+
+    // Set background color from current colour mode
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    let bg_color = palette.background_color();
+    scroll_view.setBackgroundColor(&bg_color);
+
+    scroll_view
+}
+
+// ---------------------------------------------------------------------------
+// Text View Creation
+// ---------------------------------------------------------------------------
+
+fn create_text_view(scroll_view: &NSScrollView, mtm: MainThreadMarker) -> Retained<ReaderTextView> {
+    let content_size = scroll_view.contentSize();
+
+    let text_frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(content_size.width, content_size.height),
+    );
+
+    let text_view = ReaderTextView::new_with_frame(text_frame, mtm);
+
+    text_view.setEditable(false);
+    text_view.setSelectable(true);
+    text_view.setRichText(true);
+
+    // Set background color from current colour mode
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    let bg_color = palette.background_color();
+    text_view.setBackgroundColor(&bg_color);
+
+    // Margins (Tufte style: generous left/right, comfortable top)
+    text_view.setTextContainerInset(NSSize::new(80.0, 60.0));
+
+    // Text container: track view width but cap at MAX_CONTENT_WIDTH
+    // Text will reflow when window is narrow, stay at max when wide
+    if let Some(container) = unsafe { text_view.textContainer() } {
+        // Don't track view width - we'll set it explicitly
+        container.setWidthTracksTextView(false);
+        container.setLineFragmentPadding(0.0);
+        // Initial width is max content width; will reflow if window is narrower
+        container.setContainerSize(NSSize::new(MAX_CONTENT_WIDTH, f64::MAX));
+    }
+
+    // Configure layout manager for predictable text rendering
+    if let Some(layout_manager) = unsafe { text_view.layoutManager() } {
+        // Don't use font leading (makes line spacing more predictable)
+        layout_manager.setUsesFontLeading(false);
+    }
+
+    // Enable live resize for responsive reflow
+    text_view.setAutoresizingMask(
+        objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+            | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+
+    text_view.setMinSize(NSSize::new(0.0, content_size.height));
+    text_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
+    text_view.setVerticallyResizable(true);
+    text_view.setHorizontallyResizable(false);
+
+    scroll_view.setDocumentView(Some(&text_view));
+
+    // Apply AA mode settings
+    configure_text_view_aa(&text_view);
+
+    // Configure link appearance (override default blue)
+    configure_link_appearance(&text_view);
+
+    text_view
+}
+
+/// Configure link text attributes to use our custom colors instead of system blue
+fn configure_link_appearance(text_view: &ReaderTextView) {
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    configure_link_appearance_with_palette(text_view, &palette);
+}
+
+// ---------------------------------------------------------------------------
+// Userland Bar Creation
+// ---------------------------------------------------------------------------
+
+/// Create the userland bar containing URL input and status panel.
+/// Returns (container_view, user_input_field, status_panel_field).
+fn create_userland_bar(
+    content_rect: NSRect,
+    mtm: MainThreadMarker,
+) -> (Retained<NSView>, Retained<NSTextField>, Retained<NSTextField>) {
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+
+    // Container view for the bar
+    let bar_frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(content_rect.size.width, USERLAND_BAR_HEIGHT),
+    );
+    let bar = NSView::initWithFrame(mtm.alloc(), bar_frame);
+
+    // Bar background colour (slightly darker than document background)
+    let bg = palette.background;
+    let darken = 0.02;
+    let r = (bg[0] - darken).max(0.0);
+    let g = (bg[1] - darken).max(0.0);
+    let b = (bg[2] - darken).max(0.0);
+
+    bar.setWantsLayer(true);
+    if let Some(layer) = bar.layer() {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
+        }
+
+        unsafe {
+            let cg_color = CGColorCreateGenericRGB(r, g, b, 1.0);
+            // Use raw objc_msgSend to avoid RefEncode requirement
+            #[link(name = "objc", kind = "dylib")]
+            extern "C" {
+                fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+            }
+            let sel = objc2::sel!(setBackgroundColor:);
+            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
+            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
+            objc_msgSend(layer_ptr, sel_ptr, cg_color);
+        }
+    }
+
+    // User input field (URL display, left side)
+    // Reserve space for: padding + input + padding + status + padding + hamburger + padding
+    let input_width = content_rect.size.width - STATUS_PANEL_WIDTH - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING * 4.0;
+    let input_frame = NSRect::new(
+        NSPoint::new(USERLAND_BAR_PADDING, 4.0),
+        NSSize::new(input_width, USERLAND_BAR_HEIGHT - 8.0),
+    );
+    let user_input = NSTextField::initWithFrame(mtm.alloc(), input_frame);
+
+    // Style the input field
+    user_input.setBezeled(false);
+    user_input.setDrawsBackground(false);
+    user_input.setEditable(false);
+    user_input.setSelectable(true);
+    let body_color = palette.body;
+    let text_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+        body_color[0], body_color[1], body_color[2], 0.7,
+    );
+    user_input.setTextColor(Some(&text_color));
+    let font = unsafe { objc2_app_kit::NSFont::monospacedSystemFontOfSize_weight(11.0, objc2_app_kit::NSFontWeightRegular) };
+    user_input.setFont(Some(&font));
+    user_input.setStringValue(&objc2_foundation::NSString::from_str(""));
+
+    // Autoresizing: stretch width with window
+    user_input.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
+
+    // Status panel (between input and hamburger)
+    let panel_frame = NSRect::new(
+        NSPoint::new(content_rect.size.width - STATUS_PANEL_WIDTH - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING * 2.0, 4.0),
+        NSSize::new(STATUS_PANEL_WIDTH, USERLAND_BAR_HEIGHT - 8.0),
+    );
+    let status_panel = NSTextField::initWithFrame(mtm.alloc(), panel_frame);
+
+    // Style the status panel
+    status_panel.setBezeled(false);
+    status_panel.setDrawsBackground(false);
+    status_panel.setEditable(false);
+    status_panel.setSelectable(false);
+    status_panel.setTextColor(Some(&text_color));
+    status_panel.setFont(Some(&font));
+    status_panel.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+
+    // Initial status
+    update_status_panel_text(&status_panel);
+
+    // Autoresizing: keep on right side
+    status_panel.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
+
+    // Hamburger button (far right)
+    let hamburger_frame = NSRect::new(
+        NSPoint::new(content_rect.size.width - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING, 2.0),
+        NSSize::new(HAMBURGER_BUTTON_WIDTH, USERLAND_BAR_HEIGHT - 4.0),
+    );
+    let hamburger = objc2_app_kit::NSButton::initWithFrame(mtm.alloc(), hamburger_frame);
+    hamburger.setTitle(&objc2_foundation::NSString::from_str("☰"));
+    #[allow(deprecated)]
+    hamburger.setBezelStyle(objc2_app_kit::NSBezelStyle::Inline);
+    hamburger.setBordered(false);
+
+    // Style hamburger button text
+    let hamburger_font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
+    unsafe {
+        let _: () = objc2::msg_send![&hamburger, setFont: &*hamburger_font];
+    }
+
+    // Set action for hamburger button
+    unsafe {
+        hamburger.setTarget(Some(&hamburger));
+        hamburger.setAction(Some(objc2::sel!(toggleDrawer)));
+    }
+
+    // Autoresizing: keep on right side
+    hamburger.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
+
+    // Store hamburger button reference
+    HAMBURGER_BUTTON.with(|hb| *hb.borrow_mut() = Some(hamburger.clone()));
+
+    // Add fields to bar
+    bar.addSubview(&user_input);
+    bar.addSubview(&status_panel);
+    bar.addSubview(&hamburger);
+
+    (bar, user_input, status_panel)
+}
+
+/// Update the status panel text with current font scale and colour mode.
+fn update_status_panel_text(panel: &NSTextField) {
+    let scale = document_renderer::font_scale();
+    let mode = COLOUR_MODE.with(|m| *m.borrow());
+
+    let status_text = format!("{:.0}%  {}", scale * 100.0, mode.name());
+    panel.setStringValue(&objc2_foundation::NSString::from_str(&status_text));
+}
+
+/// Update the status panel (call after font scale or colour mode changes).
+pub(crate) fn refresh_status_panel() {
+    STATUS_PANEL.with(|sp| {
+        if let Some(panel) = sp.borrow().as_ref() {
+            update_status_panel_text(panel);
+        }
+    });
+}
+
+/// Set the URL displayed in the user input field.
+fn set_url(url: &str) {
+    CURRENT_URL.with(|u| *u.borrow_mut() = url.to_string());
+    USER_INPUT.with(|ui| {
+        if let Some(input) = ui.borrow().as_ref() {
+            input.setStringValue(&objc2_foundation::NSString::from_str(url));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Drawer
+// ---------------------------------------------------------------------------
+
+/// Check if the drawer is open.
+pub(crate) fn is_drawer_open() -> bool {
+    DRAWER_OPEN.with(|d| d.get())
+}
+
+/// Toggle the drawer open/closed.
+pub(crate) fn toggle_drawer() {
+    let is_open = DRAWER_OPEN.with(|d| d.get());
+
+    if is_open {
+        close_drawer();
+    } else {
+        open_drawer();
+    }
+}
+
+/// Open the drawer.
+fn open_drawer() {
+    DRAWER_OPEN.with(|d| d.set(true));
+
+    // Create drawer view if needed
+    DRAWER_VIEW.with(|dv| {
+        if dv.borrow().is_none() {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let drawer = create_drawer_view(mtm);
+                *dv.borrow_mut() = Some(drawer);
+            }
+        }
+    });
+
+    // Add drawer view to window and animate
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            if let Some(content_view) = window.contentView() {
+                DRAWER_VIEW.with(|dv| {
+                    if let Some(drawer) = dv.borrow().as_ref() {
+                        // Position drawer on the right side
+                        let content_frame = content_view.frame();
+                        let drawer_frame = NSRect::new(
+                            NSPoint::new(content_frame.size.width - DRAWER_WIDTH, USERLAND_BAR_HEIGHT),
+                            NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
+                        );
+                        drawer.setFrame(drawer_frame);
+                        drawer.setHidden(false);
+
+                        // Add to content view if not already
+                        if unsafe { drawer.superview() }.is_none() {
+                            content_view.addSubview(drawer);
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    // Shrink scroll view to make room
+    resize_scroll_view_for_drawer(true);
+}
+
+/// Close the drawer.
+fn close_drawer() {
+    DRAWER_OPEN.with(|d| d.set(false));
+
+    // Hide drawer view
+    DRAWER_VIEW.with(|dv| {
+        if let Some(drawer) = dv.borrow().as_ref() {
+            drawer.setHidden(true);
+        }
+    });
+
+    // Restore scroll view size
+    resize_scroll_view_for_drawer(false);
+}
+
+/// Resize the scroll view when drawer opens/closes.
+fn resize_scroll_view_for_drawer(drawer_open: bool) {
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            if let Some(content_view) = window.contentView() {
+                let content_frame = content_view.frame();
+
+                // Find and resize the scroll view (first subview)
+                let subviews = content_view.subviews();
+                for i in 0..subviews.len() {
+                    let subview = subviews.objectAtIndex(i);
+                    // Check if this is the scroll view (by checking class or position)
+                    if subview.frame().origin.y > 0.0 {
+                        // This is the scroll view (above the userland bar)
+                        let new_width = if drawer_open {
+                            content_frame.size.width - DRAWER_WIDTH
+                        } else {
+                            content_frame.size.width
+                        };
+                        let new_frame = NSRect::new(
+                            NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
+                            NSSize::new(new_width, content_frame.size.height - USERLAND_BAR_HEIGHT),
+                        );
+                        subview.setFrame(new_frame);
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Create the drawer view with tabs.
+fn create_drawer_view(mtm: MainThreadMarker) -> Retained<NSView> {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(DRAWER_WIDTH, 400.0));
+    let drawer = NSView::initWithFrame(mtm.alloc(), frame);
+
+    // Dark background
+    drawer.setWantsLayer(true);
+    if let Some(layer) = drawer.layer() {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
+        }
+
+        unsafe {
+            let cg_color = CGColorCreateGenericRGB(0.12, 0.12, 0.12, 1.0);
+            #[link(name = "objc", kind = "dylib")]
+            extern "C" {
+                fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+            }
+            let sel = objc2::sel!(setBackgroundColor:);
+            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
+            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
+            objc_msgSend(layer_ptr, sel_ptr, cg_color);
+        }
+    }
+
+    // Add tab labels
+    let tabs = [
+        ("Bookmarks", [0.30, 0.85, 0.40]),  // green
+        ("History", [0.95, 0.55, 0.30]),    // orange
+        ("Settings", [0.55, 0.75, 0.90]),   // blue
+    ];
+
+    for (i, (name, color)) in tabs.iter().enumerate() {
+        let y = frame.size.height - 60.0 - (i as f64 * 50.0);
+
+        // Tab label
+        let label_frame = NSRect::new(
+            NSPoint::new(20.0, y),
+            NSSize::new(DRAWER_WIDTH - 40.0, 40.0),
+        );
+        let label = NSTextField::initWithFrame(mtm.alloc(), label_frame);
+        label.setBezeled(false);
+        label.setDrawsBackground(false);
+        label.setEditable(false);
+        label.setSelectable(false);
+
+        let text_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
+            color[0], color[1], color[2], 1.0,
+        );
+        label.setTextColor(Some(&text_color));
+        let font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
+        label.setFont(Some(&font));
+        label.setStringValue(&objc2_foundation::NSString::from_str(name));
+
+        drawer.addSubview(&label);
+    }
+
+    drawer
+}
+
+// ---------------------------------------------------------------------------
+// History Navigation
+// ---------------------------------------------------------------------------
+
+/// Navigate to a URL, adding it to history.
+/// If we're not at the end of history, truncate forward history.
+#[allow(dead_code)]  // Will be used when link clicking is implemented
+pub(crate) fn navigate_to(url: &str) {
+    HISTORY.with(|h| {
+        let mut history = h.borrow_mut();
+        let current_index = HISTORY_INDEX.with(|i| i.get());
+
+        // If we're not at the end, truncate forward history
+        if current_index + 1 < history.len() {
+            history.truncate(current_index + 1);
+        }
+
+        // Add new URL to history
+        history.push(url.to_string());
+        HISTORY_INDEX.with(|i| i.set(history.len() - 1));
+    });
+
+    // Update UI and load the URL
+    set_url(url);
+    load_url(url);
+}
+
+/// Go back in history. Returns true if successful.
+pub(crate) fn navigate_back() -> bool {
+    let can_go = HISTORY_INDEX.with(|i| i.get() > 0);
+    if !can_go {
+        return false;
+    }
+
+    HISTORY_INDEX.with(|i| i.set(i.get() - 1));
+
+    let url = HISTORY.with(|h| {
+        let history = h.borrow();
+        let index = HISTORY_INDEX.with(|i| i.get());
+        history.get(index).cloned()
+    });
+
+    if let Some(url) = url {
+        set_url(&url);
+        load_url(&url);
+        true
+    } else {
+        false
+    }
+}
+
+/// Go forward in history. Returns true if successful.
+pub(crate) fn navigate_forward() -> bool {
+    let can_go = HISTORY.with(|h| {
+        let history = h.borrow();
+        let index = HISTORY_INDEX.with(|i| i.get());
+        index + 1 < history.len()
+    });
+
+    if !can_go {
+        return false;
+    }
+
+    HISTORY_INDEX.with(|i| i.set(i.get() + 1));
+
+    let url = HISTORY.with(|h| {
+        let history = h.borrow();
+        let index = HISTORY_INDEX.with(|i| i.get());
+        history.get(index).cloned()
+    });
+
+    if let Some(url) = url {
+        set_url(&url);
+        load_url(&url);
+        true
+    } else {
+        false
+    }
+}
+
+/// Load a URL by resolving the protocol and displaying the document.
+fn load_url(url: &str) {
+    let url = url.to_string();
+
+    // Spawn async task to fetch document
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            match protocols::resolve(&url).await {
+                Ok(protocol) => {
+                    let mut toolkit = NativeViewToolkit::new();
+                    protocol.build(&mut toolkit);
+                    if let Some(doc) = toolkit.document {
+                        // Dispatch to main thread
+                        unsafe {
+                            use std::ffi::c_void;
+                            extern "C" {
+                                fn dispatch_async_f(
+                                    queue: *mut c_void,
+                                    context: *mut c_void,
+                                    work: extern "C" fn(*mut c_void),
+                                );
+                                static _dispatch_main_q: c_void;
+                            }
+
+                            let doc_box = Box::new(doc);
+                            let doc_ptr = Box::into_raw(doc_box) as *mut c_void;
+
+                            extern "C" fn display_callback(context: *mut c_void) {
+                                unsafe {
+                                    let doc = Box::from_raw(context as *mut Document);
+                                    display_document(&doc);
+                                }
+                            }
+
+                            dispatch_async_f(
+                                std::ptr::addr_of!(_dispatch_main_q) as *mut c_void,
+                                doc_ptr,
+                                display_callback,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Protocol error: {e}");
+                }
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Heading Navigation (for keyboard.rs)
+// ---------------------------------------------------------------------------
+
+/// Jump to the next heading. Returns true if successful.
+pub(crate) fn jump_to_next_heading() -> bool {
+    HEADINGS.with(|h| {
+        let headings = h.borrow();
+        if headings.is_empty() {
+            return false;
+        }
+
+        FOCUSED_HEADING.with(|f| {
+            let mut focused = f.borrow_mut();
+            let next = match *focused {
+                Some(i) if i + 1 < headings.len() => i + 1,
+                Some(_) => 0, // Wrap around
+                None => 0,
+            };
+            *focused = Some(next);
+
+            // Scroll to the heading
+            TEXT_VIEW.with(|tv| {
+                if let Some(text_view) = tv.borrow().as_ref() {
+                    let location = headings[next].location;
+                    let range = objc2_foundation::NSRange::new(location, 0);
+                    text_view.scrollRangeToVisible(range);
+                }
+            });
+
+            true
+        })
+    })
+}
+
+/// Jump to the previous heading. Returns true if successful.
+pub(crate) fn jump_to_previous_heading() -> bool {
+    HEADINGS.with(|h| {
+        let headings = h.borrow();
+        if headings.is_empty() {
+            return false;
+        }
+
+        FOCUSED_HEADING.with(|f| {
+            let mut focused = f.borrow_mut();
+            let prev = match *focused {
+                Some(i) if i > 0 => i - 1,
+                Some(_) => headings.len() - 1, // Wrap around
+                None => headings.len() - 1,
+            };
+            *focused = Some(prev);
+
+            // Scroll to the heading
+            TEXT_VIEW.with(|tv| {
+                if let Some(text_view) = tv.borrow().as_ref() {
+                    let location = headings[prev].location;
+                    let range = objc2_foundation::NSRange::new(location, 0);
+                    text_view.scrollRangeToVisible(range);
+                }
+            });
+
+            true
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Font Scaling
+// ---------------------------------------------------------------------------
+
+/// Increase font scale by one step and re-render the document.
+pub(crate) fn increase_font_scale() {
+    let current = document_renderer::font_scale();
+    let new_scale = current + document_renderer::FONT_SCALE_STEP;
+    document_renderer::set_font_scale(new_scale);
+
+    // Update status panel
+    refresh_status_panel();
+
+    // Re-render the document with new scale
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+/// Decrease font scale by one step and re-render the document.
+pub(crate) fn decrease_font_scale() {
+    let current = document_renderer::font_scale();
+    let new_scale = current - document_renderer::FONT_SCALE_STEP;
+    document_renderer::set_font_scale(new_scale);
+
+    // Update status panel
+    refresh_status_panel();
+
+    // Re-render the document with new scale
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+/// Reset font scale to 100% and re-render the document.
+pub(crate) fn reset_font_scale() {
+    document_renderer::set_font_scale(1.0);
+
+    // Update status panel
+    refresh_status_panel();
+
+    // Re-render the document with new scale
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colour Mode
+// ---------------------------------------------------------------------------
+
+/// Cycle to the next colour mode and re-render the document.
+pub(crate) fn cycle_colour_mode() {
+    // Get the new mode
+    let new_mode = COLOUR_MODE.with(|m| {
+        let mut mode = m.borrow_mut();
+        *mode = mode.next();
+        *mode
+    });
+
+    // Apply the new mode to window/views
+    apply_colour_mode(new_mode);
+
+    // Update status panel
+    refresh_status_panel();
+
+    // Re-render the document with new colours
+    // Clone the document first to release the borrow before calling display_document
+    let doc = CURRENT_DOCUMENT.with(|d| d.borrow().clone());
+    if let Some(doc) = doc {
+        display_document(&doc);
+    }
+}
+
+/// Apply the colour mode to window, scroll view, and text view backgrounds.
+fn apply_colour_mode(mode: ColourMode) {
+    let palette = mode.palette();
+    let bg_color = palette.background_color();
+
+    // Update window background
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            window.setBackgroundColor(Some(&bg_color));
+
+            // Update scroll view background
+            if let Some(content_view) = window.contentView() {
+                // The content view should be the scroll view
+                if let Some(scroll_view) = content_view.downcast_ref::<NSScrollView>() {
+                    scroll_view.setBackgroundColor(&bg_color);
+                }
+            }
+        }
+    });
+
+    // Update text view background
+    TEXT_VIEW.with(|tv| {
+        if let Some(text_view) = tv.borrow().as_ref() {
+            text_view.setBackgroundColor(&bg_color);
+
+            // Update link appearance for new palette
+            configure_link_appearance_with_palette(text_view, &palette);
+        }
+    });
+}
+
+/// Configure link text attributes with the given palette
+fn configure_link_appearance_with_palette(text_view: &ReaderTextView, palette: &ColourPalette) {
+    let link_color = palette.link_color();
+    let underline_style = objc2_foundation::NSNumber::new_i64(1); // NSUnderlineStyleSingle
+
+    unsafe {
+        let dict: *mut objc2::runtime::AnyObject = objc2::msg_send![
+            objc2::class!(NSMutableDictionary),
+            new
+        ];
+
+        let _: () = objc2::msg_send![
+            dict,
+            setObject: &*link_color,
+            forKey: objc2_app_kit::NSForegroundColorAttributeName
+        ];
+
+        let _: () = objc2::msg_send![
+            dict,
+            setObject: &*underline_style,
+            forKey: objc2_app_kit::NSUnderlineStyleAttributeName
+        ];
+
+        let _: () = objc2::msg_send![
+            text_view,
+            setLinkTextAttributes: dict
+        ];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Document Display
+// ---------------------------------------------------------------------------
+
+fn display_document(doc: &Document) {
+    let mtm = MainThreadMarker::new().expect("must be on main thread");
+
+    // Store document for re-rendering on colour mode change
+    CURRENT_DOCUMENT.with(|d| *d.borrow_mut() = Some(doc.clone()));
+
+    // Set the palette before rendering
+    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
+    document_renderer::set_palette(palette);
+
+    TEXT_VIEW.with(|tv| {
+        if let Some(text_view) = tv.borrow().as_ref() {
+            let result = document_renderer::render_document(doc, mtm);
+
+            // Store headings for keyboard navigation
+            HEADINGS.with(|h| *h.borrow_mut() = result.headings);
+            FOCUSED_HEADING.with(|f| *f.borrow_mut() = None);
+
+            if let Some(text_storage) = unsafe { text_view.textStorage() } {
+                text_storage.setAttributedString(&result.attributed_string);
+            }
+
+            // Update window title
+            WINDOW.with(|w| {
+                if let Some(window) = w.borrow().as_ref() {
+                    if !doc.title.is_empty() {
+                        let title = objc2_foundation::NSString::from_str(&doc.title);
+                        window.setTitle(&title);
+                    }
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Font Registration
+// ---------------------------------------------------------------------------
+
+fn register_fonts() {
+    use core_graphics::data_provider::CGDataProvider;
+    use core_graphics::font::CGFont;
+    use foreign_types_shared::ForeignType;
+    use std::ffi::c_void;
+    use std::sync::Arc;
+
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        fn CTFontManagerRegisterGraphicsFont(
+            font: *mut c_void,
+            error: *mut *mut c_void,
+        ) -> bool;
+    }
+
+    let font_names = ["ET Book Roman", "ET Book Bold", "ET Book Italic"];
+    let font_storages = [&ETBOOK_ROMAN, &ETBOOK_BOLD, &ETBOOK_ITALIC];
+
+    for (i, font_data) in [ET_BOOK_ROMAN, ET_BOOK_BOLD, ET_BOOK_ITALIC].iter().enumerate() {
+        let data_arc = Arc::new(font_data.to_vec());
+        let provider = CGDataProvider::from_buffer(data_arc);
+        match CGFont::from_data_provider(provider) {
+            Ok(cg_font) => {
+                let font_ptr = cg_font.as_ptr() as *mut c_void;
+
+                // Register with font manager
+                let result = unsafe {
+                    CTFontManagerRegisterGraphicsFont(font_ptr, std::ptr::null_mut())
+                };
+
+                // Store the CGFont pointer for direct CTFont creation
+                // We need to retain it since CGFont will be dropped
+                unsafe {
+                    extern "C" {
+                        fn CGFontRetain(font: *mut c_void) -> *mut c_void;
+                    }
+                    let retained = CGFontRetain(font_ptr);
+                    font_storages[i].set(CGFontPtr(retained)).ok();
+                }
+
+                eprintln!("Font registration {}: {} = {}", font_names[i], result, if result { "OK" } else { "FAILED" });
+            }
+            Err(_) => {
+                eprintln!("Failed to create CGFont from {}", font_names[i]);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+
+fn main() {
+    // Parse AA mode from environment variable
+    let aa_mode = match std::env::var("AA_MODE").as_deref() {
+        Ok("none") | Ok("noaa") => AAMode::NoAA,
+        Ok("nosmooth") | Ok("sharp") => AAMode::NoSmoothing,
+        _ => AAMode::Default,
+    };
+    AA_MODE.with(|m| m.set(aa_mode));
+    eprintln!("Anti-aliasing mode: {:?}", aa_mode);
+
+    // Register embedded fonts
+    register_fonts();
+
     let uri = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "hello://".to_string());
 
-    let text_only = std::env::args().any(|a| a == "--text");
+    // Store initial URL for display and add to history
+    CURRENT_URL.with(|u| *u.borrow_mut() = uri.clone());
+    HISTORY.with(|h| h.borrow_mut().push(uri.clone()));
+    HISTORY_INDEX.with(|i| i.set(0));
 
     eprintln!("Resolving {uri}...");
-    let protocol = protocols::resolve(&uri).await?;
 
-    let mut content = view::ViewContent::new();
-    protocol.build(&mut content);
+    // Create channel for document delivery
+    let (tx, rx) = mpsc::channel::<Document>();
+    DOCUMENT_SENDER.set(tx).ok();
 
-    if text_only {
-        if let Some(doc) = &content.document {
-            print_document(doc);
-        } else {
-            println!("NO DOCUMENT — protocol did not set a document");
-        }
-        return Ok(());
-    }
-
-    let app = view::App::new(content, uri);
-    app.run()
-}
-
-fn print_document(doc: &Document) {
-    println!("STATUS: {}", doc.status);
-    println!("TITLE: {}", doc.title);
-    if let Some(sub) = &doc.subtitle {
-        println!("SUBTITLE: {sub}");
-    }
-    if let Some(byline) = &doc.byline {
-        if !byline.authors.is_empty() {
-            println!("AUTHORS: {}", byline.authors.join(", "));
-        }
-        if let Some(src) = &byline.source {
-            println!("SOURCE: {src}");
-        }
-    }
-    println!("TOC: {} entries", doc.toc.len());
-    for entry in &doc.toc {
-        println!("  {}{}", "  ".repeat(entry.level as usize - 1), entry.text);
-    }
-    println!("BLOCKS: {}", doc.blocks.len());
-    for (i, block) in doc.blocks.iter().enumerate() {
-        print_block(block, i, 0);
-    }
-    println!("REFERENCES: {}", doc.references.len());
-}
-
-fn print_block(block: &Block, index: usize, indent: usize) {
-    let pad = "  ".repeat(indent);
-    match block {
-        Block::Heading { level, text, anchor } => {
-            println!("{pad}[{index}] H{level} (#{anchor}): {}", inline_text(text));
-        }
-        Block::Paragraph(inlines) => {
-            let text = inline_text(inlines);
-            let preview = if text.len() > 120 { &text[..120] } else { &text };
-            println!("{pad}[{index}] P: {preview}");
-        }
-        Block::Image { src, alt } => {
-            println!("{pad}[{index}] IMG: {alt} — {src}");
-        }
-        Block::Figure { src, alt, caption } => {
-            println!("{pad}[{index}] FIG: {alt} — {src}");
-            println!("{pad}       caption: {}", inline_text(caption));
-        }
-        Block::UnorderedList(items) => {
-            println!("{pad}[{index}] UL ({} items)", items.len());
-            for (j, item) in items.iter().enumerate() {
-                for b in &item.content {
-                    print_block(b, j, indent + 1);
+    // Spawn async task to fetch document
+    let uri_clone = uri.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            match protocols::resolve(&uri_clone).await {
+                Ok(protocol) => {
+                    let mut toolkit = NativeViewToolkit::new();
+                    protocol.build(&mut toolkit);
+                    if let Some(doc) = toolkit.document {
+                        if let Some(tx) = DOCUMENT_SENDER.get() {
+                            tx.send(doc).ok();
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Protocol error: {e}");
                 }
             }
-        }
-        Block::OrderedList { items, start } => {
-            println!("{pad}[{index}] OL ({} items, start={start})", items.len());
-            for (j, item) in items.iter().enumerate() {
-                for b in &item.content {
-                    print_block(b, j, indent + 1);
-                }
-            }
-        }
-        Block::CodeBlock { language, code } => {
-            let lang = language.as_deref().unwrap_or("plain");
-            let preview = if code.len() > 80 { &code[..80] } else { code };
-            println!("{pad}[{index}] CODE ({lang}): {preview}");
-        }
-        Block::BlockQuote(blocks) => {
-            println!("{pad}[{index}] BLOCKQUOTE ({} blocks)", blocks.len());
-            for (j, b) in blocks.iter().enumerate() {
-                print_block(b, j, indent + 1);
-            }
-        }
-        Block::Table { caption, headers, rows } => {
-            let cap = caption.as_ref().map(|c| inline_text(c)).unwrap_or_default();
-            println!("{pad}[{index}] TABLE: {cap} ({} cols, {} rows)", headers.len(), rows.len());
-        }
-        Block::ThematicBreak => {
-            println!("{pad}[{index}] ---");
-        }
-    }
-}
+        });
+    });
 
-fn inline_text(inlines: &[Inline]) -> String {
-    let mut out = String::new();
-    for inline in inlines {
-        match inline {
-            Inline::Text(t) => out.push_str(t),
-            Inline::Strong(c) | Inline::Emphasis(c) | Inline::Superscript(c) | Inline::Subscript(c) => {
-                out.push_str(&inline_text(c));
+    // Set up main thread marker
+    let mtm = MainThreadMarker::new().expect("must run on main thread");
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    let delegate = AppDelegate::new(mtm);
+    let delegate_proto: &ProtocolObject<dyn NSApplicationDelegate> =
+        ProtocolObject::from_ref(&*delegate);
+    app.setDelegate(Some(delegate_proto));
+
+    // Poll for document on a timer (simple approach for PoC)
+    std::thread::spawn(move || {
+        loop {
+            if let Ok(doc) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                // Need to dispatch to main thread
+                // For now, store in a global and let main loop pick it up
+                eprintln!("Document received: {}", doc.title);
+
+                // Use dispatch_async to run on main thread
+                // This is a simplified approach - in production we'd use proper Cocoa dispatch
+                unsafe {
+                    use std::ffi::c_void;
+
+                    // dispatch functions are in libSystem, which is always linked
+                    // Note: dispatch_get_main_queue is a macro that returns _dispatch_main_q
+                    extern "C" {
+                        fn dispatch_async_f(
+                            queue: *mut c_void,
+                            context: *mut c_void,
+                            work: extern "C" fn(*mut c_void),
+                        );
+                        static _dispatch_main_q: c_void;
+                    }
+
+                    // Store document in a box and leak it for the callback
+                    let doc_box = Box::new(doc);
+                    let doc_ptr = Box::into_raw(doc_box) as *mut c_void;
+
+                    extern "C" fn display_callback(context: *mut c_void) {
+                        unsafe {
+                            let doc = Box::from_raw(context as *mut Document);
+                            display_document(&doc);
+                        }
+                    }
+
+                    dispatch_async_f(
+                        std::ptr::addr_of!(_dispatch_main_q) as *mut c_void,
+                        doc_ptr,
+                        display_callback,
+                    );
+                }
+                break;
             }
-            Inline::Link { content, .. } => out.push_str(&inline_text(content)),
-            Inline::Code(t) => out.push_str(t),
         }
-    }
-    out
+    });
+
+    app.run();
 }
