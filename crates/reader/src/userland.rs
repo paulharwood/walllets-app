@@ -12,10 +12,56 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::MainThreadMarker;
+use objc2::{define_class, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSButton, NSTextField, NSView};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CALayer;
+
+// ---------------------------------------------------------------------------
+// PillTextField — NSTextField subclass with rounded focus ring
+// ---------------------------------------------------------------------------
+
+/// Horizontal padding inside the pill container. The focus ring mask expands
+/// to cover the full pill shape rather than just the inset text field.
+const INPUT_PADDING: f64 = 12.0;
+
+define_class!(
+    #[unsafe(super(NSTextField))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PillTextField"]
+    pub(crate) struct PillTextField;
+
+    unsafe impl NSObjectProtocol for PillTextField {}
+
+    #[allow(non_snake_case)]
+    impl PillTextField {
+        /// Return the bounds for the focus ring mask — expanded to cover the pill container.
+        #[unsafe(method(focusRingMaskBounds))]
+        fn focusRingMaskBounds(&self) -> NSRect {
+            let bounds: NSRect = unsafe { objc2::msg_send![super(self), bounds] };
+            NSRect::new(
+                NSPoint::new(-INPUT_PADDING, 0.0),
+                NSSize::new(bounds.size.width + INPUT_PADDING * 2.0, bounds.size.height),
+            )
+        }
+
+        /// Draw a rounded rect focus ring mask matching the pill shape.
+        #[unsafe(method(drawFocusRingMask))]
+        fn drawFocusRingMask(&self) {
+            let mask_bounds: NSRect = unsafe { objc2::msg_send![self, focusRingMaskBounds] };
+            let radius = mask_bounds.size.height / 2.0;
+            unsafe {
+                let path: *mut objc2::runtime::AnyObject = objc2::msg_send![
+                    objc2::class!(NSBezierPath),
+                    bezierPathWithRoundedRect: mask_bounds,
+                    xRadius: radius,
+                    yRadius: radius
+                ];
+                let _: () = objc2::msg_send![path, fill];
+            }
+        }
+    }
+);
 
 // ColourMode is used via crate::COLOUR_MODE
 
@@ -429,7 +475,7 @@ pub(crate) fn create_control_bar(
         NSSize::new(PROTOCOL_SELECTOR_WIDTH, 24.0),
     );
     let protocol_button = NSButton::initWithFrame(mtm.alloc(), protocol_frame);
-    protocol_button.setTitle(&objc2_foundation::NSString::from_str("https ▼"));
+    protocol_button.setTitle(&objc2_foundation::NSString::from_str("▼ https"));
     protocol_button.setBordered(false);
 
     let proto_font = objc2_app_kit::NSFont::systemFontOfSize(13.0);
@@ -452,7 +498,7 @@ pub(crate) fn create_control_bar(
     separator.setEditable(false);
     separator.setSelectable(false);
     separator.setTextColor(Some(&dim_text_color));
-    let sep_font = objc2_app_kit::NSFont::systemFontOfSize(13.0);
+    let sep_font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
     separator.setFont(Some(&sep_font));
     separator.setStringValue(&objc2_foundation::NSString::from_str("://"));
 
@@ -463,7 +509,7 @@ pub(crate) fn create_control_bar(
     let right_buttons_width = NAV_BUTTON_WIDTH * 2.0 + MENU_BUTTON_WIDTH + CONTROL_BAR_PADDING * 2.0;
     let input_width = bar_width - input_x - right_buttons_width - 8.0;  // Margin on right
     let input_height = 26.0;
-    let input_padding = 12.0;  // Horizontal padding inside the pill (Chrome-style)
+    let input_padding = INPUT_PADDING;  // Horizontal padding inside the pill (Chrome-style)
 
     // Create pill container (provides rounded background)
     let pill_frame = NSRect::new(
@@ -479,12 +525,21 @@ pub(crate) fn create_control_bar(
         set_layer_corner_radius(&layer, input_height / 2.0);  // Fully rounded
     }
 
-    // Text field is inset from container edges
+    // Text field is inset from container edges and vertically centred.
+    // A 13pt system font needs ~20px; centre that within the 26px pill.
+    let text_field_height = 20.0;
+    let text_y = (input_height - text_field_height) / 2.0;
     let text_frame = NSRect::new(
-        NSPoint::new(input_padding, 0.0),
-        NSSize::new(input_width - (input_padding * 2.0), input_height),
+        NSPoint::new(input_padding, text_y),
+        NSSize::new(input_width - (input_padding * 2.0), text_field_height),
     );
-    let url_input = NSTextField::initWithFrame(mtm.alloc(), text_frame);
+    // Use PillTextField subclass — draws a rounded focus ring matching the pill container
+    let url_input: Retained<NSTextField> = unsafe {
+        let class = PillTextField::class();
+        let alloc_obj: *mut objc2::runtime::AnyObject = objc2::msg_send![class, alloc];
+        let obj: *mut NSTextField = objc2::msg_send![alloc_obj, initWithFrame: text_frame];
+        Retained::from_raw(obj).unwrap()
+    };
 
     url_input.setBezeled(false);
     url_input.setDrawsBackground(false);  // No background - container provides it
