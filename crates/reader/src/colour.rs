@@ -90,7 +90,7 @@ impl ColourPalette {
             subtitle: [0.40, 0.40, 0.40],
             secondary: [0.50, 0.50, 0.50],
             byline: [0.55, 0.18, 0.18],  // Plush red for small caps byline
-            link: [0.40, 0.25, 0.25],  // Subtle: near body color with hint of red
+            link: [0.70, 0.30, 0.30],  // Lighter red for better visibility
             code: [0.20, 0.20, 0.20],
             code_bg: [0.96, 0.96, 0.94],
             quote_bar: [0.70, 0.70, 0.70],

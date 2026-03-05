@@ -12,8 +12,10 @@
 //! - Cmd+0: reset font size to 100%
 //! - Cmd+[: navigate back in history
 //! - Cmd+]: navigate forward in history
-//! - Cmd+B: toggle drawer (bookmarks/history/settings)
-//! - Escape: close drawer (if open)
+//! - Cmd+B: toggle side panel (bookmarks/history/settings)
+//! - Cmd+U: toggle userland visibility
+//! - Cmd+Return: navigate to URL in input field
+//! - Escape: close side panel (if open)
 //!
 //! Also handles link clicks and hover effects:
 //! - Wikipedia internal links (/wiki/...) navigate within the app
@@ -32,7 +34,7 @@ use objc2_foundation::{NSObjectProtocol, NSPoint, NSRange, NSRect, NSString, NSU
 // Hover state tracking
 // ---------------------------------------------------------------------------
 
-/// Track the currently hovered link range for underline effect.
+// Track the currently hovered link range for underline effect.
 thread_local! {
     static HOVERED_LINK_RANGE: RefCell<Option<NSRange>> = const { RefCell::new(None) };
 }
@@ -148,10 +150,10 @@ define_class!(
                     }
                 }
 
-                // Escape: close drawer if open, otherwise scroll to top
+                // Escape: close side panel if open, otherwise scroll to top
                 "\u{1B}" => {
-                    if crate::is_drawer_open() {
-                        crate::toggle_drawer();
+                    if crate::is_side_panel_open() {
+                        crate::toggle_side_panel();
                     } else if let Some(sv) = &scroll_view {
                         scroll_to_top(sv);
                     }
@@ -204,9 +206,19 @@ define_class!(
                     crate::navigate_forward();
                 }
 
-                // Cmd+B: toggle drawer (bookmarks/history/settings)
+                // Cmd+B: toggle side panel (bookmarks/history/settings)
                 "b" if has_cmd => {
-                    crate::toggle_drawer();
+                    crate::toggle_side_panel();
+                }
+
+                // Cmd+U: toggle userland visibility (distraction-free mode)
+                "u" if has_cmd => {
+                    crate::userland::toggle_userland_visibility();
+                }
+
+                // Cmd+Return or Cmd+Enter: navigate to URL in input field
+                "\r" if has_cmd => {
+                    crate::navigate_from_input();
                 }
 
                 // Pass unhandled keys to super

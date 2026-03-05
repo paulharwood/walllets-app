@@ -86,6 +86,40 @@ The GPU renderer served its purpose as a proof of concept. Production quality re
 | 0.36 | Animated scroll — smooth scrolling with easing for keyboard navigation | View | Done |
 | 0.37 | Drawer animation — view shrinks with rounded corners when drawer opens | View | Done |
 
+### Phase 0c — Userland Architecture
+
+**Architectural insight**: The Userland is the persistent control surface. Views are disposable document containers that live *on top of* the userland. The goal is minimal interface while reading — no clutter or distracting tools.
+
+**Userland contains:**
+- Control bar (status bar at bottom)
+- Side panel with bookmarks, settings, and tab list of open views
+- Can be shown/hidden while reading (keyboard toggle)
+- Not a fixed UX — can be manipulated without distracting the reader
+
+**Views:**
+- Disposable document containers
+- Can be created, destroyed, manipulated
+- Designed for distraction-free reading
+- User chooses whether to keep userland visible
+
+| ID | Deliverable | Layer | Status |
+|----|-------------|-------|--------|
+| 0.40 | Userland module — refactor drawer to `userland.rs` with UserlandState | Userland | In Progress |
+| 0.41 | View lifecycle — create, show, hide, destroy with proper memory cleanup | View | |
+| 0.42 | Empty state — welcoming UI when no view is open | Userland | |
+| 0.43 | Userland visibility toggle — single key hides/shows all userland chrome | Userland | |
+| 0.44 | URL input — editable field to create new views | Userland | |
+| 0.45 | View collection — store multiple views with unique IDs | View | |
+| 0.46 | Tab list in side panel — show open views, click to switch | Userland | |
+| 0.47 | View switching — hide current, show selected, preserve state | View | |
+| 0.48 | Close view from tab list — X button removes view | Userland | |
+| 0.49 | Keyboard view navigation — Cmd+1/2/3 or Ctrl+Tab to switch | Userland | |
+| 0.50 | Session persistence — save open tabs on quit, restore on launch | Userland | |
+| 0.51 | View thumbnails — mini previews in side panel | View + Userland | |
+| 0.52 | Add view button — "+" in side panel to create new empty view | Userland | |
+| 0.53 | Userland animation polish — smooth show/hide, panel slide | View | |
+| 0.54 | Accessibility audit — full VoiceOver pass on new Userland | Userland | |
+
 ---
 
 ## Phase 1 — Intelligence + General Web

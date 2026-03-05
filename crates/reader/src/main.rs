@@ -7,6 +7,7 @@ mod colour;
 mod document_renderer;
 mod keyboard;
 mod protocols;
+mod userland;
 
 pub(crate) use colour::{ColourMode, ColourPalette};
 
@@ -18,7 +19,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSScrollView, NSTextField, NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSScrollView, NSTextView, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 
 use crate::keyboard::ReaderTextView;
@@ -58,25 +59,14 @@ const MAX_CONTENT_WIDTH: f64 = 580.0;
 // Margin on each side of the text
 const TEXT_INSET: f64 = 80.0;
 
-// ---------------------------------------------------------------------------
-// Userland bar constants
-// ---------------------------------------------------------------------------
-
-/// Height of the userland bar at bottom of window
-const USERLAND_BAR_HEIGHT: f64 = 28.0;
-/// Padding inside the userland bar
-const USERLAND_BAR_PADDING: f64 = 8.0;
-/// Width reserved for status panel on the right
-const STATUS_PANEL_WIDTH: f64 = 200.0;
-/// Width of hamburger button
-const HAMBURGER_BUTTON_WIDTH: f64 = 32.0;
-/// Width of drawer panel when open
-const DRAWER_WIDTH: f64 = 250.0;
+// Userland constants are in userland.rs
+use userland::CONTROL_BAR_HEIGHT;
 
 // Store window globally to prevent deallocation
 thread_local! {
     static WINDOW: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
     static TEXT_VIEW: RefCell<Option<Retained<ReaderTextView>>> = const { RefCell::new(None) };
+    static SCROLL_VIEW: RefCell<Option<Retained<NSScrollView>>> = const { RefCell::new(None) };
     static WINDOW_DELEGATE: RefCell<Option<Retained<WindowDelegate>>> = const { RefCell::new(None) };
     /// Heading positions for keyboard navigation.
     static HEADINGS: RefCell<Vec<document_renderer::HeadingPosition>> = const { RefCell::new(Vec::new()) };
@@ -86,24 +76,16 @@ thread_local! {
     static COLOUR_MODE: RefCell<ColourMode> = const { RefCell::new(ColourMode::Light) };
     /// Current document (for re-rendering on mode change).
     static CURRENT_DOCUMENT: RefCell<Option<wallets_core::Document>> = const { RefCell::new(None) };
-    /// URL display field (Userland).
-    static USER_INPUT: RefCell<Option<Retained<objc2_app_kit::NSTextField>>> = const { RefCell::new(None) };
-    /// Status panel showing codes, font size, colour mode (Userland).
-    static STATUS_PANEL: RefCell<Option<Retained<objc2_app_kit::NSTextField>>> = const { RefCell::new(None) };
     /// Current URL being displayed.
     static CURRENT_URL: RefCell<String> = const { RefCell::new(String::new()) };
     /// Navigation history (list of visited URLs).
     static HISTORY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Current position in history (index into HISTORY).
     static HISTORY_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Drawer open state.
-    static DRAWER_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Drawer view.
-    static DRAWER_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
-    /// Hamburger button.
-    static HAMBURGER_BUTTON: RefCell<Option<Retained<objc2_app_kit::NSButton>>> = const { RefCell::new(None) };
     /// Top fade gradient view.
     static TOP_FADE_VIEW: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
+    /// Whether the document view has been created.
+    static VIEW_CREATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // Store registered CGFonts for direct CTFont creation
@@ -165,54 +147,125 @@ define_class!(
             let content_rect = window.contentView().unwrap().frame();
             let container = NSView::initWithFrame(mtm.alloc(), content_rect);
 
-            // Create userland bar at bottom
-            let (userland_bar, user_input, status_panel) = create_userland_bar(content_rect, mtm);
+            // Set container background color - dark for empty state (userland surface)
+            container.setWantsLayer(true);
+            if let Some(layer) = container.layer() {
+                #[link(name = "CoreGraphics", kind = "framework")]
+                extern "C" {
+                    fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
+                }
+                unsafe {
+                    // Dark background for userland surface
+                    let cg_color = CGColorCreateGenericRGB(0.12, 0.12, 0.12, 1.0);
+                    let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
+                    let sel = objc2::sel!(setBackgroundColor:);
+                    let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
+                    #[link(name = "objc", kind = "dylib")]
+                    extern "C" {
+                        fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+                    }
+                    objc_msgSend(layer_ptr, sel_ptr, cg_color);
+                }
+            }
 
-            // Set initial URL in user input
-            let url = CURRENT_URL.with(|u| u.borrow().clone());
-            user_input.setStringValue(&objc2_foundation::NSString::from_str(&url));
+            // Create action handler for button clicks and text field actions
+            let action_handler = ActionHandler::new(mtm);
 
-            USER_INPUT.with(|ui| *ui.borrow_mut() = Some(user_input));
-            STATUS_PANEL.with(|sp| *sp.borrow_mut() = Some(status_panel));
+            // Create control bar at bottom - this is the persistent control surface
+            let (control_bar, url_input, _status_panel) = userland::create_control_bar(content_rect, mtm);
 
-            // Create scroll view (above userland bar)
-            let scroll_rect = NSRect::new(
-                NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
-                NSSize::new(content_rect.size.width, content_rect.size.height - USERLAND_BAR_HEIGHT),
-            );
-            let scroll_view = create_scroll_view(scroll_rect, mtm);
-            let text_view = create_text_view(&scroll_view, mtm);
+            // Set URL input action to navigate
+            unsafe {
+                url_input.setTarget(Some(&action_handler));
+                url_input.setAction(Some(objc2::sel!(navigateToUrl:)));
+            }
 
-            // Store text view for later updates
-            TEXT_VIEW.with(|tv| *tv.borrow_mut() = Some(text_view.clone()));
+            // Set hamburger button action to toggle reveal
+            userland::MENU_BUTTON.with(|mb| {
+                if let Some(menu_button) = mb.borrow().as_ref() {
+                    unsafe {
+                        menu_button.setTarget(Some(&action_handler));
+                        menu_button.setAction(Some(objc2::sel!(toggleReveal:)));
+                    }
+                }
+            });
 
-            // Set loading message
-            let loading_text = objc2_foundation::NSString::from_str("Loading...");
-            text_view.setString(&loading_text);
+            // Set back button action
+            userland::BACK_BUTTON.with(|bb| {
+                if let Some(back_button) = bb.borrow().as_ref() {
+                    unsafe {
+                        back_button.setTarget(Some(&action_handler));
+                        back_button.setAction(Some(objc2::sel!(navigateBack:)));
+                    }
+                }
+            });
 
-            // Add subviews to container
-            container.addSubview(&scroll_view);
-            container.addSubview(&userland_bar);
+            // Set forward button action
+            userland::FORWARD_BUTTON.with(|fb| {
+                if let Some(forward_button) = fb.borrow().as_ref() {
+                    unsafe {
+                        forward_button.setTarget(Some(&action_handler));
+                        forward_button.setAction(Some(objc2::sel!(navigateForward:)));
+                    }
+                }
+            });
 
-            // Add top fade gradient (on top of scroll view for visual effect)
-            let fade_view = create_top_fade_view(content_rect, mtm);
-            container.addSubview(&fade_view);
-            TOP_FADE_VIEW.with(|tv| *tv.borrow_mut() = Some(fade_view.clone()));
+            // Store action handler to prevent deallocation
+            ACTION_HANDLER.with(|ah| *ah.borrow_mut() = Some(action_handler));
 
-            // Enable autoresizing for scroll view
-            scroll_view.setAutoresizingMask(
-                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
-                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
-            );
-            // Userland bar: fixed height, width stretches
-            userland_bar.setAutoresizingMask(
+            // Store control bar reference
+            userland::CONTROL_BAR_VIEW.with(|cb| *cb.borrow_mut() = Some(control_bar.clone()));
+
+            // Add control bar (bottom layer)
+            container.addSubview(&control_bar);
+
+            // Control bar: fixed height, width stretches
+            control_bar.setAutoresizingMask(
                 objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
             );
-            // Fade view: fixed height, stays at top, width stretches
-            fade_view.setAutoresizingMask(
-                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
-                    | objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin,
-            );
+
+            // Create thumbnail panel (left side of userland)
+            let thumbnail_panel = userland::create_thumbnail_panel(content_rect, mtm);
+            container.addSubview(&thumbnail_panel);
+
+            // Initialize thumbnail panel content (creates the + button) and wire it up
+            userland::update_thumbnail_panel();
+            wire_up_new_view_button();
+
+            // Create overlay (floating controls, hidden until view is opened)
+            let overlay = userland::create_overlay(content_rect, mtm);
+            overlay.setHidden(true);
+            container.addSubview(&overlay);
+
+            // Create tab bar (overlay with title, close, hamburger)
+            let tab_bar = userland::create_tab_bar(content_rect, mtm);
+            tab_bar.setHidden(true);
+            container.addSubview(&tab_bar);
+
+            // Wire up tab bar buttons
+            ACTION_HANDLER.with(|ah| {
+                if let Some(handler) = ah.borrow().as_ref() {
+                    // Wire up close button (×) to close the current view
+                    userland::TAB_CLOSE_BUTTON.with(|cb| {
+                        if let Some(close_btn) = cb.borrow().as_ref() {
+                            unsafe {
+                                close_btn.setTarget(Some(handler));
+                                close_btn.setAction(Some(objc2::sel!(closeCurrentView)));
+                            }
+                        }
+                    });
+
+                    // Wire up hamburger button (☰) to toggle reveal
+                    userland::TAB_HAMBURGER_BUTTON.with(|hb| {
+                        if let Some(hamburger) = hb.borrow().as_ref() {
+                            unsafe {
+                                hamburger.setTarget(Some(handler));
+                                hamburger.setAction(Some(objc2::sel!(toggleReveal:)));
+                            }
+                        }
+                    });
+                }
+            });
 
             // Set container as content view
             window.setContentView(Some(&container));
@@ -231,8 +284,9 @@ define_class!(
             WINDOW_DELEGATE.with(|wd| *wd.borrow_mut() = Some(win_delegate));
             WINDOW.with(|w| *w.borrow_mut() = Some(window));
 
-            // Initial text container sizing
-            update_text_container_width();
+            // Create menu bar with Edit menu (required for Cmd+V paste to work)
+            let app = NSApplication::sharedApplication(mtm);
+            setup_menu_bar(&app, mtm);
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -243,6 +297,71 @@ define_class!(
 );
 
 impl AppDelegate {
+    fn new(_mtm: MainThreadMarker) -> Retained<Self> {
+        let class = Self::class();
+        unsafe {
+            let obj: *mut Self = objc2::msg_send![class, new];
+            Retained::from_raw(obj).unwrap()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Action Handler (handles button clicks and text field actions)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static ACTION_HANDLER: RefCell<Option<Retained<ActionHandler>>> = const { RefCell::new(None) };
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ActionHandler"]
+    pub struct ActionHandler;
+
+    unsafe impl NSObjectProtocol for ActionHandler {}
+
+    impl ActionHandler {
+        /// Called when Enter is pressed in the URL input field.
+        #[unsafe(method(navigateToUrl:))]
+        fn navigate_to_url(&self, _sender: &NSObject) {
+            navigate_from_input();
+        }
+
+        /// Called when the + button is clicked to create a new view.
+        #[unsafe(method(createNewView:))]
+        fn create_new_view(&self, _sender: &NSObject) {
+            navigate_from_input();
+        }
+
+        /// Called when the hamburger button is clicked to toggle reveal.
+        #[unsafe(method(toggleReveal:))]
+        fn toggle_reveal(&self, _sender: &NSObject) {
+            userland::toggle_reveal();
+        }
+
+        /// Called when the close button is clicked.
+        #[unsafe(method(closeCurrentView))]
+        fn close_current_view_action(&self) {
+            close_current_view();
+        }
+
+        /// Called when the back button is clicked.
+        #[unsafe(method(navigateBack:))]
+        fn navigate_back_action(&self, _sender: &NSObject) {
+            navigate_back();
+        }
+
+        /// Called when the forward button is clicked.
+        #[unsafe(method(navigateForward:))]
+        fn navigate_forward_action(&self, _sender: &NSObject) {
+            navigate_forward();
+        }
+    }
+);
+
+impl ActionHandler {
     fn new(_mtm: MainThreadMarker) -> Retained<Self> {
         let class = Self::class();
         unsafe {
@@ -385,15 +504,85 @@ fn create_window(mtm: MainThreadMarker) -> Retained<NSWindow> {
     window.setTitle(&ns_title);
     window.setMinSize(NSSize::new(400.0, 300.0));
 
-    // Set background color from current colour mode
-    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
-    let bg_color = palette.background_color();
+    // Set background color to dark (matches userland surface)
+    // The document view will have its own background from the colour mode
+    let bg_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(0.12, 0.12, 0.12, 1.0);
     window.setBackgroundColor(Some(&bg_color));
 
     // SAFETY: We manage the window ourselves
     unsafe { window.setReleasedWhenClosed(false) };
 
     window
+}
+
+// ---------------------------------------------------------------------------
+// Menu Bar Setup
+// ---------------------------------------------------------------------------
+
+/// Set up the application menu bar with Edit menu (required for Cmd+V paste).
+fn setup_menu_bar(app: &NSApplication, mtm: MainThreadMarker) {
+    use objc2_app_kit::{NSMenu, NSMenuItem};
+
+    // Create main menu bar
+    let main_menu = NSMenu::new(mtm);
+
+    // Create Edit menu
+    let edit_menu = NSMenu::new(mtm);
+    edit_menu.setTitle(&objc2_foundation::NSString::from_str("Edit"));
+
+    // Cut (Cmd+X)
+    let cut_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &objc2_foundation::NSString::from_str("Cut"),
+            Some(objc2::sel!(cut:)),
+            &objc2_foundation::NSString::from_str("x"),
+        )
+    };
+    edit_menu.addItem(&cut_item);
+
+    // Copy (Cmd+C)
+    let copy_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &objc2_foundation::NSString::from_str("Copy"),
+            Some(objc2::sel!(copy:)),
+            &objc2_foundation::NSString::from_str("c"),
+        )
+    };
+    edit_menu.addItem(&copy_item);
+
+    // Paste (Cmd+V)
+    let paste_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &objc2_foundation::NSString::from_str("Paste"),
+            Some(objc2::sel!(paste:)),
+            &objc2_foundation::NSString::from_str("v"),
+        )
+    };
+    edit_menu.addItem(&paste_item);
+
+    // Select All (Cmd+A)
+    let select_all_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &objc2_foundation::NSString::from_str("Select All"),
+            Some(objc2::sel!(selectAll:)),
+            &objc2_foundation::NSString::from_str("a"),
+        )
+    };
+    edit_menu.addItem(&select_all_item);
+
+    // Create Edit menu item for menu bar and set submenu
+    let edit_menu_item = NSMenuItem::new(mtm);
+    edit_menu_item.setSubmenu(Some(&edit_menu));
+
+    // Add Edit menu to menu bar
+    main_menu.addItem(&edit_menu_item);
+
+    // Set as application menu
+    app.setMainMenu(Some(&main_menu));
 }
 
 // ---------------------------------------------------------------------------
@@ -552,514 +741,244 @@ fn configure_link_appearance(text_view: &ReaderTextView) {
 }
 
 // ---------------------------------------------------------------------------
-// Userland Bar Creation
+// Document View Creation (lazy)
 // ---------------------------------------------------------------------------
 
-/// Create the userland bar containing URL input and status panel.
-/// Returns (container_view, user_input_field, status_panel_field).
-fn create_userland_bar(
-    content_rect: NSRect,
-    mtm: MainThreadMarker,
-) -> (Retained<NSView>, Retained<NSTextField>, Retained<NSTextField>) {
-    let palette = COLOUR_MODE.with(|m| m.borrow().palette());
-
-    // Container view for the bar
-    let bar_frame = NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(content_rect.size.width, USERLAND_BAR_HEIGHT),
-    );
-    let bar = NSView::initWithFrame(mtm.alloc(), bar_frame);
-
-    // Bar background colour (slightly darker than document background)
-    let bg = palette.background;
-    let darken = 0.02;
-    let r = (bg[0] - darken).max(0.0);
-    let g = (bg[1] - darken).max(0.0);
-    let b = (bg[2] - darken).max(0.0);
-
-    bar.setWantsLayer(true);
-    if let Some(layer) = bar.layer() {
-        #[link(name = "CoreGraphics", kind = "framework")]
-        extern "C" {
-            fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
-        }
-
-        unsafe {
-            let cg_color = CGColorCreateGenericRGB(r, g, b, 1.0);
-            // Use raw objc_msgSend to avoid RefEncode requirement
-            #[link(name = "objc", kind = "dylib")]
-            extern "C" {
-                fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
+/// Create the document view (scroll view + text view + fade) if it doesn't exist.
+/// The document view is disposable - the userland is the persistent control surface.
+fn ensure_document_view_exists() {
+    // If view exists but is hidden, just show it
+    if SCROLL_VIEW.with(|sv| sv.borrow().is_some()) {
+        SCROLL_VIEW.with(|sv| {
+            if let Some(scroll_view) = sv.borrow().as_ref() {
+                scroll_view.setHidden(false);
             }
-            let sel = objc2::sel!(setBackgroundColor:);
-            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
-            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
-            objc_msgSend(layer_ptr, sel_ptr, cg_color);
+        });
+        TOP_FADE_VIEW.with(|tv| {
+            if let Some(fade_view) = tv.borrow().as_ref() {
+                fade_view.setHidden(false);
+            }
+        });
+        // Hide userland elements (view covers them)
+        hide_userland_for_view();
+        VIEW_CREATED.with(|v| v.set(true));
+        return;
+    }
+
+    // Check if already created and visible
+    if VIEW_CREATED.with(|v| v.get()) {
+        return;
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    WINDOW.with(|w| {
+        if let Some(window) = w.borrow().as_ref() {
+            if let Some(content_view) = window.contentView() {
+                let content_rect = content_view.frame();
+
+                // Create scroll view covering entire window (view covers userland)
+                let scroll_rect = NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(content_rect.size.width, content_rect.size.height),
+                );
+                let scroll_view = create_scroll_view(scroll_rect, mtm);
+                let text_view = create_text_view(&scroll_view, mtm);
+
+                // Store views
+                TEXT_VIEW.with(|tv| *tv.borrow_mut() = Some(text_view));
+                SCROLL_VIEW.with(|sv| *sv.borrow_mut() = Some(scroll_view.clone()));
+
+                // Add scroll view on top of userland elements
+                content_view.addSubview(&scroll_view);
+
+                // Create and add top fade gradient
+                let fade_view = create_top_fade_view(content_rect, mtm);
+                content_view.addSubview(&fade_view);
+                TOP_FADE_VIEW.with(|tv| *tv.borrow_mut() = Some(fade_view.clone()));
+
+                // Set autoresizing masks
+                scroll_view.setAutoresizingMask(
+                    objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                        | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+                );
+                fade_view.setAutoresizingMask(
+                    objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                        | objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin,
+                );
+
+                // Hide userland elements (view covers them)
+                hide_userland_for_view();
+
+                VIEW_CREATED.with(|v| v.set(true));
+
+                // Initial text container sizing
+                update_text_container_width();
+            }
         }
-    }
-
-    // User input field (URL display, left side)
-    // Reserve space for: padding + input + padding + status + padding + hamburger + padding
-    let input_width = content_rect.size.width - STATUS_PANEL_WIDTH - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING * 4.0;
-    let input_frame = NSRect::new(
-        NSPoint::new(USERLAND_BAR_PADDING, 4.0),
-        NSSize::new(input_width, USERLAND_BAR_HEIGHT - 8.0),
-    );
-    let user_input = NSTextField::initWithFrame(mtm.alloc(), input_frame);
-
-    // Style the input field
-    user_input.setBezeled(false);
-    user_input.setDrawsBackground(false);
-    user_input.setEditable(false);
-    user_input.setSelectable(true);
-    let body_color = palette.body;
-    let text_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
-        body_color[0], body_color[1], body_color[2], 0.7,
-    );
-    user_input.setTextColor(Some(&text_color));
-    let font = unsafe { objc2_app_kit::NSFont::monospacedSystemFontOfSize_weight(11.0, objc2_app_kit::NSFontWeightRegular) };
-    user_input.setFont(Some(&font));
-    user_input.setStringValue(&objc2_foundation::NSString::from_str(""));
-
-    // Autoresizing: stretch width with window
-    user_input.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
-
-    // Status panel (between input and hamburger)
-    let panel_frame = NSRect::new(
-        NSPoint::new(content_rect.size.width - STATUS_PANEL_WIDTH - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING * 2.0, 4.0),
-        NSSize::new(STATUS_PANEL_WIDTH, USERLAND_BAR_HEIGHT - 8.0),
-    );
-    let status_panel = NSTextField::initWithFrame(mtm.alloc(), panel_frame);
-
-    // Style the status panel
-    status_panel.setBezeled(false);
-    status_panel.setDrawsBackground(false);
-    status_panel.setEditable(false);
-    status_panel.setSelectable(false);
-    status_panel.setTextColor(Some(&text_color));
-    status_panel.setFont(Some(&font));
-    status_panel.setAlignment(objc2_app_kit::NSTextAlignment::Right);
-
-    // Initial status
-    update_status_panel_text(&status_panel);
-
-    // Autoresizing: keep on right side
-    status_panel.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
-
-    // Hamburger button (far right)
-    let hamburger_frame = NSRect::new(
-        NSPoint::new(content_rect.size.width - HAMBURGER_BUTTON_WIDTH - USERLAND_BAR_PADDING, 2.0),
-        NSSize::new(HAMBURGER_BUTTON_WIDTH, USERLAND_BAR_HEIGHT - 4.0),
-    );
-    let hamburger = objc2_app_kit::NSButton::initWithFrame(mtm.alloc(), hamburger_frame);
-    hamburger.setTitle(&objc2_foundation::NSString::from_str("☰"));
-    #[allow(deprecated)]
-    hamburger.setBezelStyle(objc2_app_kit::NSBezelStyle::Inline);
-    hamburger.setBordered(false);
-
-    // Style hamburger button text
-    let hamburger_font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
-    unsafe {
-        let _: () = objc2::msg_send![&hamburger, setFont: &*hamburger_font];
-    }
-
-    // Set action for hamburger button
-    unsafe {
-        hamburger.setTarget(Some(&hamburger));
-        hamburger.setAction(Some(objc2::sel!(toggleDrawer)));
-    }
-
-    // Autoresizing: keep on right side
-    hamburger.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin);
-
-    // Store hamburger button reference
-    HAMBURGER_BUTTON.with(|hb| *hb.borrow_mut() = Some(hamburger.clone()));
-
-    // Add fields to bar
-    bar.addSubview(&user_input);
-    bar.addSubview(&status_panel);
-    bar.addSubview(&hamburger);
-
-    (bar, user_input, status_panel)
+    });
 }
 
-/// Update the status panel text with current font scale and colour mode.
-fn update_status_panel_text(panel: &NSTextField) {
-    let scale = document_renderer::font_scale();
-    let mode = COLOUR_MODE.with(|m| *m.borrow());
+/// Hide userland elements when view is expanded (view covers the userland).
+fn hide_userland_for_view() {
+    // Hide control bar
+    userland::CONTROL_BAR_VIEW.with(|cb| {
+        if let Some(bar) = cb.borrow().as_ref() {
+            bar.setHidden(true);
+        }
+    });
 
-    let status_text = format!("{:.0}%  {}", scale * 100.0, mode.name());
-    panel.setStringValue(&objc2_foundation::NSString::from_str(&status_text));
+    // Hide thumbnail panel (the + button is inside it)
+    userland::THUMBNAIL_PANEL.with(|tp| {
+        if let Some(panel) = tp.borrow().as_ref() {
+            panel.setHidden(true);
+        }
+    });
+
+    // Show the overlay (tab bar with title + close + hamburger) and bring to front
+    userland::TAB_BAR_VIEW.with(|tv| {
+        if let Some(tab_bar) = tv.borrow().as_ref() {
+            tab_bar.setHidden(false);
+            // Bring to front by removing and re-adding
+            if let Some(superview) = unsafe { tab_bar.superview() } {
+                tab_bar.removeFromSuperview();
+                superview.addSubview(tab_bar);
+            }
+        }
+    });
+
+    // Update state
+    userland::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.revealed = false;
+    });
+}
+
+/// Show userland elements when view is closed or userland is revealed.
+fn show_userland() {
+    // Show control bar
+    userland::CONTROL_BAR_VIEW.with(|cb| {
+        if let Some(bar) = cb.borrow().as_ref() {
+            bar.setHidden(false);
+        }
+    });
+
+    // Show thumbnail panel (includes the + button)
+    userland::THUMBNAIL_PANEL.with(|tp| {
+        if let Some(panel) = tp.borrow().as_ref() {
+            panel.setHidden(false);
+        }
+    });
+
+    // Update thumbnail panel content and wire up button
+    userland::update_thumbnail_panel();
+    wire_up_new_view_button();
+
+    // Update state
+    userland::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.revealed = true;
+    });
+}
+
+/// Wire up the new view button's action to the action handler.
+fn wire_up_new_view_button() {
+    ACTION_HANDLER.with(|ah| {
+        if let Some(handler) = ah.borrow().as_ref() {
+            userland::NEW_VIEW_BUTTON.with(|b| {
+                if let Some(button) = b.borrow().as_ref() {
+                    unsafe {
+                        button.setTarget(Some(handler));
+                        button.setAction(Some(objc2::sel!(createNewView:)));
+                    }
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Userland Delegations
+// ---------------------------------------------------------------------------
+
+/// Check if side panel is open.
+pub(crate) fn is_side_panel_open() -> bool {
+    userland::is_side_panel_open()
+}
+
+/// Toggle side panel visibility.
+pub(crate) fn toggle_side_panel() {
+    userland::toggle_side_panel()
 }
 
 /// Update the status panel (call after font scale or colour mode changes).
 pub(crate) fn refresh_status_panel() {
-    STATUS_PANEL.with(|sp| {
-        if let Some(panel) = sp.borrow().as_ref() {
-            update_status_panel_text(panel);
-        }
-    });
+    userland::refresh_status_panel()
 }
 
-/// Set the URL displayed in the user input field.
+/// Set the URL displayed in the URL input field.
 fn set_url(url: &str) {
     CURRENT_URL.with(|u| *u.borrow_mut() = url.to_string());
-    USER_INPUT.with(|ui| {
-        if let Some(input) = ui.borrow().as_ref() {
-            input.setStringValue(&objc2_foundation::NSString::from_str(url));
+    userland::set_url(url);
+}
+
+/// Close the current view (called when X is clicked on tab bar via ObjC selector).
+#[allow(dead_code)]  // Called via ObjC runtime selector
+pub(crate) fn close_current_view() {
+    // Hide the document view
+    SCROLL_VIEW.with(|sv| {
+        if let Some(scroll_view) = sv.borrow().as_ref() {
+            scroll_view.setHidden(true);
         }
     });
+
+    // Hide top fade
+    TOP_FADE_VIEW.with(|tv| {
+        if let Some(fade_view) = tv.borrow().as_ref() {
+            fade_view.setHidden(true);
+        }
+    });
+
+    // Hide overlay (tab bar)
+    userland::set_tab_bar_visible(false);
+
+    // Clear current document
+    CURRENT_DOCUMENT.with(|d| *d.borrow_mut() = None);
+
+    // Clear URL display
+    userland::set_url("");
+
+    // Mark view as not visible (but keep it allocated for reuse)
+    VIEW_CREATED.with(|v| v.set(false));
+
+    // Update userland state - close the view
+    userland::STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        if let Some(id) = state.active_view_id {
+            state.close_view(id);
+        }
+    });
+
+    // Show userland (control bar, thumbnail panel, new view button)
+    show_userland();
+
+    // Update thumbnail panel to reflect closed view
+    userland::update_thumbnail_panel();
 }
 
 // ---------------------------------------------------------------------------
-// Drawer
+// URL Input Handling
 // ---------------------------------------------------------------------------
 
-/// Check if the drawer is open.
-pub(crate) fn is_drawer_open() -> bool {
-    DRAWER_OPEN.with(|d| d.get())
-}
-
-/// Toggle the drawer open/closed.
-pub(crate) fn toggle_drawer() {
-    let is_open = DRAWER_OPEN.with(|d| d.get());
-
-    if is_open {
-        close_drawer();
-    } else {
-        open_drawer();
+/// Navigate to the URL currently in the input field.
+/// Called when user presses Enter in the URL field.
+pub(crate) fn navigate_from_input() {
+    let url = userland::get_url();
+    if !url.is_empty() {
+        navigate_to(&url);
     }
-}
-
-/// Open the drawer.
-fn open_drawer() {
-    DRAWER_OPEN.with(|d| d.set(true));
-
-    // Create drawer view if needed
-    DRAWER_VIEW.with(|dv| {
-        if dv.borrow().is_none() {
-            if let Some(mtm) = MainThreadMarker::new() {
-                let drawer = create_drawer_view(mtm);
-                *dv.borrow_mut() = Some(drawer);
-            }
-        }
-    });
-
-    // Add drawer view to window and animate it sliding in
-    WINDOW.with(|w| {
-        if let Some(window) = w.borrow().as_ref() {
-            if let Some(content_view) = window.contentView() {
-                DRAWER_VIEW.with(|dv| {
-                    if let Some(drawer) = dv.borrow().as_ref() {
-                        let content_frame = content_view.frame();
-
-                        // Start position: off-screen to the right
-                        let start_frame = NSRect::new(
-                            NSPoint::new(content_frame.size.width, USERLAND_BAR_HEIGHT),
-                            NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
-                        );
-                        // End position: visible on the right
-                        let end_frame = NSRect::new(
-                            NSPoint::new(content_frame.size.width - DRAWER_WIDTH, USERLAND_BAR_HEIGHT),
-                            NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
-                        );
-
-                        // Set initial position off-screen
-                        drawer.setFrame(start_frame);
-                        drawer.setHidden(false);
-
-                        // Add to content view if not already
-                        if unsafe { drawer.superview() }.is_none() {
-                            content_view.addSubview(drawer);
-                        }
-
-                        // Animate drawer sliding in
-                        animate_view_frame(drawer, end_frame);
-                    }
-                });
-            }
-        }
-    });
-
-    // Shrink scroll view to make room (animated)
-    resize_scroll_view_for_drawer(true);
-}
-
-/// Close the drawer.
-fn close_drawer() {
-    DRAWER_OPEN.with(|d| d.set(false));
-
-    // Restore scroll view size first (animated) - this will cover the drawer
-    resize_scroll_view_for_drawer(false);
-
-    // Animate drawer sliding out
-    WINDOW.with(|w| {
-        if let Some(window) = w.borrow().as_ref() {
-            if let Some(content_view) = window.contentView() {
-                DRAWER_VIEW.with(|dv| {
-                    if let Some(drawer) = dv.borrow().as_ref() {
-                        let content_frame = content_view.frame();
-
-                        // End position: off-screen to the right
-                        let end_frame = NSRect::new(
-                            NSPoint::new(content_frame.size.width, USERLAND_BAR_HEIGHT),
-                            NSSize::new(DRAWER_WIDTH, content_frame.size.height - USERLAND_BAR_HEIGHT),
-                        );
-
-                        // Animate drawer sliding out
-                        animate_view_frame(drawer, end_frame);
-                    }
-                });
-            }
-        }
-    });
-}
-
-/// Drawer animation duration
-const DRAWER_ANIMATION_DURATION: f64 = 0.25;
-/// Corner radius for the content card when drawer is open
-const DRAWER_CARD_CORNER_RADIUS: f64 = 12.0;
-/// Inset for the card effect when drawer is open
-const DRAWER_CARD_INSET: f64 = 8.0;
-
-/// Resize the scroll view when drawer opens/closes with animation.
-fn resize_scroll_view_for_drawer(drawer_open: bool) {
-    WINDOW.with(|w| {
-        if let Some(window) = w.borrow().as_ref() {
-            if let Some(content_view) = window.contentView() {
-                let content_frame = content_view.frame();
-
-                // Find and resize the scroll view (first subview above userland bar)
-                let subviews = content_view.subviews();
-                for i in 0..subviews.len() {
-                    let subview = subviews.objectAtIndex(i);
-                    // Check if this is the scroll view (by checking position)
-                    if subview.frame().origin.y > 0.0 && subview.frame().origin.y < 100.0 {
-                        // This is the scroll view (above the userland bar)
-                        let (new_frame, corner_radius) = if drawer_open {
-                            // Card effect: inset from edges with rounded corners
-                            let inset = DRAWER_CARD_INSET;
-                            (
-                                NSRect::new(
-                                    NSPoint::new(inset, USERLAND_BAR_HEIGHT + inset),
-                                    NSSize::new(
-                                        content_frame.size.width - DRAWER_WIDTH - inset * 2.0,
-                                        content_frame.size.height - USERLAND_BAR_HEIGHT - inset * 2.0,
-                                    ),
-                                ),
-                                DRAWER_CARD_CORNER_RADIUS,
-                            )
-                        } else {
-                            (
-                                NSRect::new(
-                                    NSPoint::new(0.0, USERLAND_BAR_HEIGHT),
-                                    NSSize::new(
-                                        content_frame.size.width,
-                                        content_frame.size.height - USERLAND_BAR_HEIGHT,
-                                    ),
-                                ),
-                                0.0,
-                            )
-                        };
-
-                        // Animate the frame change
-                        animate_view_frame(&subview, new_frame);
-
-                        // Animate corner radius on the scroll view's layer
-                        subview.setWantsLayer(true);
-                        if let Some(layer) = subview.layer() {
-                            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
-                            animate_layer_corner_radius(layer_ptr, corner_radius);
-                            // Clip to bounds for rounded corners
-                            layer.setMasksToBounds(drawer_open);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// Animate a view's frame using NSAnimationContext.
-fn animate_view_frame(view: &NSView, new_frame: NSRect) {
-    #[link(name = "objc", kind = "dylib")]
-    extern "C" {
-        fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
-    }
-
-    unsafe {
-        let context_class = objc2::class!(NSAnimationContext);
-        let context_class_ptr = context_class as *const _ as *mut std::ffi::c_void;
-
-        // beginGrouping
-        let sel_begin = objc2::sel!(beginGrouping);
-        let sel_begin_ptr: *const std::ffi::c_void = std::mem::transmute(sel_begin);
-        objc_msgSend(context_class_ptr, sel_begin_ptr);
-
-        // Get current context
-        let sel_current = objc2::sel!(currentContext);
-        let sel_current_ptr: *const std::ffi::c_void = std::mem::transmute(sel_current);
-        let func_get: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> *mut std::ffi::c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        let context = func_get(context_class_ptr, sel_current_ptr);
-
-        // Set duration
-        let sel_duration = objc2::sel!(setDuration:);
-        let sel_duration_ptr: *const std::ffi::c_void = std::mem::transmute(sel_duration);
-        let func_duration: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, f64) =
-            std::mem::transmute(objc_msgSend as *const ());
-        func_duration(context, sel_duration_ptr, DRAWER_ANIMATION_DURATION);
-
-        // Set timing function (ease-out)
-        let timing_class = objc2::class!(CAMediaTimingFunction);
-        let timing_class_ptr = timing_class as *const _ as *mut std::ffi::c_void;
-        let ease_out_name = objc2_foundation::NSString::from_str("easeInEaseOut");
-        let sel_func_name = objc2::sel!(functionWithName:);
-        let sel_func_ptr: *const std::ffi::c_void = std::mem::transmute(sel_func_name);
-        let func_timing: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        let timing_function = func_timing(timing_class_ptr, sel_func_ptr, &*ease_out_name as *const _ as *mut _);
-
-        let sel_set_timing = objc2::sel!(setTimingFunction:);
-        let sel_set_timing_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_timing);
-        let func_set_timing: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) =
-            std::mem::transmute(objc_msgSend as *const ());
-        func_set_timing(context, sel_set_timing_ptr, timing_function);
-
-        // Get animator proxy from view
-        let sel_animator = objc2::sel!(animator);
-        let sel_animator_ptr: *const std::ffi::c_void = std::mem::transmute(sel_animator);
-        let view_ptr = view as *const _ as *mut std::ffi::c_void;
-        let animator = func_get(view_ptr, sel_animator_ptr);
-
-        // Set frame on animator
-        let sel_set_frame = objc2::sel!(setFrame:);
-        let sel_set_frame_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_frame);
-        let func_set_frame: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, NSRect) =
-            std::mem::transmute(objc_msgSend as *const ());
-        func_set_frame(animator, sel_set_frame_ptr, new_frame);
-
-        // End grouping
-        let sel_end = objc2::sel!(endGrouping);
-        let sel_end_ptr: *const std::ffi::c_void = std::mem::transmute(sel_end);
-        objc_msgSend(context_class_ptr, sel_end_ptr);
-    }
-}
-
-/// Animate a layer's corner radius.
-fn animate_layer_corner_radius(layer_ptr: *mut std::ffi::c_void, radius: f64) {
-    #[link(name = "objc", kind = "dylib")]
-    extern "C" {
-        fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
-    }
-
-    unsafe {
-        // Use CABasicAnimation for smooth corner radius animation
-        let anim_class = objc2::class!(CABasicAnimation);
-        let anim_class_ptr = anim_class as *const _ as *mut std::ffi::c_void;
-
-        let key_path = objc2_foundation::NSString::from_str("cornerRadius");
-        let sel_anim = objc2::sel!(animationWithKeyPath:);
-        let sel_anim_ptr: *const std::ffi::c_void = std::mem::transmute(sel_anim);
-        let func_anim: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
-            std::mem::transmute(objc_msgSend as *const ());
-        let animation = func_anim(anim_class_ptr, sel_anim_ptr, &*key_path as *const _ as *mut _);
-
-        // Set to value
-        let sel_set_to = objc2::sel!(setToValue:);
-        let sel_set_to_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_to);
-        let to_value = objc2_foundation::NSNumber::new_f64(radius);
-        let func_set_to: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void) =
-            std::mem::transmute(objc_msgSend as *const ());
-        func_set_to(animation, sel_set_to_ptr, &*to_value as *const _ as *mut _);
-
-        // Set duration
-        let sel_duration = objc2::sel!(setDuration:);
-        let sel_duration_ptr: *const std::ffi::c_void = std::mem::transmute(sel_duration);
-        let func_duration: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, f64) =
-            std::mem::transmute(objc_msgSend as *const ());
-        func_duration(animation, sel_duration_ptr, DRAWER_ANIMATION_DURATION);
-
-        // Add animation to layer
-        let sel_add = objc2::sel!(addAnimation:forKey:);
-        let sel_add_ptr: *const std::ffi::c_void = std::mem::transmute(sel_add);
-        let anim_key = objc2_foundation::NSString::from_str("cornerRadius");
-        let func_add: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) =
-            std::mem::transmute(objc_msgSend as *const ());
-        func_add(layer_ptr, sel_add_ptr, animation, &*anim_key as *const _ as *mut _);
-
-        // Also set the model value using message send
-        let sel_set_radius = objc2::sel!(setCornerRadius:);
-        let sel_set_radius_ptr: *const std::ffi::c_void = std::mem::transmute(sel_set_radius);
-        let func_set_radius: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_void, f64) =
-            std::mem::transmute(objc_msgSend as *const ());
-        func_set_radius(layer_ptr, sel_set_radius_ptr, radius);
-    }
-}
-
-/// Create the drawer view with tabs.
-fn create_drawer_view(mtm: MainThreadMarker) -> Retained<NSView> {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(DRAWER_WIDTH, 400.0));
-    let drawer = NSView::initWithFrame(mtm.alloc(), frame);
-
-    // Dark background
-    drawer.setWantsLayer(true);
-    if let Some(layer) = drawer.layer() {
-        #[link(name = "CoreGraphics", kind = "framework")]
-        extern "C" {
-            fn CGColorCreateGenericRGB(red: f64, green: f64, blue: f64, alpha: f64) -> *mut std::ffi::c_void;
-        }
-
-        unsafe {
-            let cg_color = CGColorCreateGenericRGB(0.12, 0.12, 0.12, 1.0);
-            #[link(name = "objc", kind = "dylib")]
-            extern "C" {
-                fn objc_msgSend(receiver: *mut std::ffi::c_void, sel: *const std::ffi::c_void, ...);
-            }
-            let sel = objc2::sel!(setBackgroundColor:);
-            let layer_ptr = &*layer as *const _ as *mut std::ffi::c_void;
-            let sel_ptr: *const std::ffi::c_void = std::mem::transmute(sel);
-            objc_msgSend(layer_ptr, sel_ptr, cg_color);
-        }
-    }
-
-    // Add tab labels (grey text, aligned to top)
-    let tabs = ["Bookmarks", "History", "Settings"];
-
-    for (i, name) in tabs.iter().enumerate() {
-        // Position from top: use negative offset from top of frame
-        // Labels will be repositioned when drawer is added to window
-        let y_from_top = 40.0 + (i as f64 * 36.0);
-
-        let label_frame = NSRect::new(
-            NSPoint::new(20.0, frame.size.height - y_from_top - 24.0),
-            NSSize::new(DRAWER_WIDTH - 40.0, 24.0),
-        );
-        let label = NSTextField::initWithFrame(mtm.alloc(), label_frame);
-        label.setBezeled(false);
-        label.setDrawsBackground(false);
-        label.setEditable(false);
-        label.setSelectable(false);
-
-        // Grey text color
-        let text_color = objc2_app_kit::NSColor::colorWithSRGBRed_green_blue_alpha(
-            0.6, 0.6, 0.6, 1.0,
-        );
-        label.setTextColor(Some(&text_color));
-        let font = objc2_app_kit::NSFont::systemFontOfSize(14.0);
-        label.setFont(Some(&font));
-        label.setStringValue(&objc2_foundation::NSString::from_str(name));
-
-        // Keep label at top when drawer resizes (flexible bottom margin)
-        label.setAutoresizingMask(
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin
-        );
-
-        drawer.addSubview(&label);
-    }
-
-    drawer
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,6 +1340,9 @@ fn configure_link_appearance_with_palette(text_view: &ReaderTextView, palette: &
 fn display_document(doc: &Document) {
     let mtm = MainThreadMarker::new().expect("must be on main thread");
 
+    // Ensure the document view exists (lazy creation)
+    ensure_document_view_exists();
+
     // Store document for re-rendering on colour mode change
     CURRENT_DOCUMENT.with(|d| *d.borrow_mut() = Some(doc.clone()));
 
@@ -1450,15 +1372,19 @@ fn display_document(doc: &Document) {
                 sv.reflectScrolledClipView(&clip_view);
             }
 
-            // Update window title
-            WINDOW.with(|w| {
-                if let Some(window) = w.borrow().as_ref() {
-                    if !doc.title.is_empty() {
+            // Update window title and tab bar
+            if !doc.title.is_empty() {
+                WINDOW.with(|w| {
+                    if let Some(window) = w.borrow().as_ref() {
                         let title = objc2_foundation::NSString::from_str(&doc.title);
                         window.setTitle(&title);
                     }
-                }
-            });
+                });
+
+                // Update and show tab bar
+                userland::update_tab_title(&doc.title);
+                userland::set_tab_bar_visible(true);
+            }
         }
     });
 }
@@ -1533,42 +1459,47 @@ fn main() {
     // Register embedded fonts
     register_fonts();
 
-    let uri = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "hello://".to_string());
-
-    // Store initial URL for display and add to history
-    CURRENT_URL.with(|u| *u.borrow_mut() = uri.clone());
-    HISTORY.with(|h| h.borrow_mut().push(uri.clone()));
-    HISTORY_INDEX.with(|i| i.set(0));
-
-    eprintln!("Resolving {uri}...");
+    // Check for URL argument - if none, start with empty state
+    let uri = std::env::args().nth(1);
 
     // Create channel for document delivery
     let (tx, rx) = mpsc::channel::<Document>();
     DOCUMENT_SENDER.set(tx).ok();
 
-    // Spawn async task to fetch document
-    let uri_clone = uri.clone();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            match protocols::resolve(&uri_clone).await {
-                Ok(protocol) => {
-                    let mut toolkit = NativeViewToolkit::new();
-                    protocol.build(&mut toolkit);
-                    if let Some(doc) = toolkit.document {
-                        if let Some(tx) = DOCUMENT_SENDER.get() {
-                            tx.send(doc).ok();
+    // Only load URL if provided as argument
+    if let Some(uri) = uri {
+        // Store initial URL for display and add to history
+        CURRENT_URL.with(|u| *u.borrow_mut() = uri.clone());
+        HISTORY.with(|h| h.borrow_mut().push(uri.clone()));
+        HISTORY_INDEX.with(|i| i.set(0));
+
+        eprintln!("Resolving {uri}...");
+
+        // Spawn async task to fetch document
+        let uri_clone = uri.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                match protocols::resolve(&uri_clone).await {
+                    Ok(protocol) => {
+                        let mut toolkit = NativeViewToolkit::new();
+                        protocol.build(&mut toolkit);
+                        if let Some(doc) = toolkit.document {
+                            if let Some(tx) = DOCUMENT_SENDER.get() {
+                                tx.send(doc).ok();
+                            }
                         }
                     }
+                    Err(e) => {
+                        eprintln!("Protocol error: {e}");
+                    }
                 }
-                Err(e) => {
-                    eprintln!("Protocol error: {e}");
-                }
-            }
+            });
         });
-    });
+    } else {
+        eprintln!("No URL provided - starting with empty state");
+        eprintln!("Enter a URL in the address bar to load content");
+    }
 
     // Set up main thread marker
     let mtm = MainThreadMarker::new().expect("must run on main thread");

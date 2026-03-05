@@ -12,6 +12,7 @@ path = "src/main.rs"
 # Core Objective-C bindings
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSObject", "NSThread", "NSNotification", "NSGeometry", "NSArray", "NSDictionary", "NSEnumerator", "NSValue"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAAnimation", "CAMediaTimingFunction"] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSWindow",
